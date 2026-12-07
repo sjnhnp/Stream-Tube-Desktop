@@ -90,8 +90,10 @@ class AppContainer(val context: Context) {
             }
         }
         scope.launch {
-            settings.edit { prefs ->
-                if (prefs[K.sbUserId].isNullOrBlank()) prefs[K.sbUserId] = SponsorBlock.newUserId()
+            if (settings.current.sbUserId.isBlank()) {
+                settings.edit { prefs ->
+                    if (prefs[K.sbUserId].isNullOrBlank()) prefs[K.sbUserId] = SponsorBlock.newUserId()
+                }
             }
         }
     }

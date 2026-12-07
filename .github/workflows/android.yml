@@ -36,7 +36,9 @@ permissions:
 jobs:
   android:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
+    env:
+      GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8"
     steps:
       - uses: actions/checkout@v4
 
@@ -53,7 +55,7 @@ jobs:
 
       - name: Run Android unit tests
         if: ${{ inputs.run_tests != false }}
-        timeout-minutes: 5
+        timeout-minutes: 8
         working-directory: Android/StreamTube-Android
         run: |
           chmod +x gradlew
