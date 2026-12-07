@@ -4,15 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       run_tests:
-        description: Run Android unit tests before building
+        description: 编译前运行单元测试 (Run Android unit tests before building)
         type: boolean
         default: true
-      release_tag:
-        description: Release tag (leave empty to use android-v<versionName>)
+      version:
+        description: 版本号，可不加 v（如 1.0 或 2.0.0）；留空则跟随最新 Release 末位自动 +1
         type: string
         default: ""
       prerelease:
-        description: Mark release as prerelease
+        description: 标记为预发布版本 (Mark release as prerelease)
         type: boolean
         default: false
   workflow_call:
@@ -57,6 +57,104 @@ jobs:
           chmod +x gradlew
           ./gradlew testDebugUnitTest --tests "com.streamtube.app.AppUpdaterTest" --tests "com.streamtube.app.LibraryDbTest" --tests "com.streamtube.app.LogicTest" --tests "com.streamtube.app.NewFeaturesTest" --tests "com.streamtube.app.ScreensTest" --tests "com.streamtube.app.AccountSyncTest" --tests "com.streamtube.app.LiveChatTest" --tests "com.streamtube.app.EndScreenTest" --no-daemon
 
+      - name: Resolve version and release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_VERSION: ${{ inputs.version }}
+          CALL_RELEASE_TAG: ${{ inputs.release_tag }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          raw_input = os.environ.get("INPUT_VERSION", "").strip()
+          call_tag = os.environ.get("CALL_RELEASE_TAG", "").strip()
+          repo = os.environ["GH_REPO"]
+          run_number = int(os.environ.get("RUN_NUMBER", "1"))
+
+          def read_gradle_version():
+              with open("Android/StreamTube-Android/app/build.gradle.kts", encoding="utf-8") as f:
+                  text = f.read()
+              m = re.search(r'versionName\b[^\n]*(?:\?:|=)\s*"([^"]+)"', text)
+              return m.group(1) if m else "1.0"
+
+          def strip_prefix(s):
+              s = re.sub(r'^android-', '', s.strip(), flags=re.IGNORECASE)
+              s = re.sub(r'^[vV]', '', s)
+              return s.strip()
+
+          def bump_version(ver):
+              if "-" in ver:
+                  base, pre = ver.split("-", 1)
+                  m = re.match(r'^(.*?)(\d+)$', pre)
+                  if m:
+                      return f"{base}-{m.group(1)}{int(m.group(2)) + 1}"
+                  ver = base
+              parts = ver.split(".")
+              if parts and parts[-1].isdigit():
+                  parts[-1] = str(int(parts[-1]) + 1)
+                  return ".".join(parts)
+              raise ValueError(f"Cannot increment version: {ver}")
+
+          def fetch_releases():
+              proc = subprocess.run(
+                  ["gh", "api", f"repos/{repo}/releases?per_page=30"],
+                  capture_output=True, text=True, check=False,
+              )
+              if proc.returncode != 0 or not proc.stdout.strip():
+                  return []
+              data = json.loads(proc.stdout)
+              if not isinstance(data, list):
+                  return []
+              data.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+              return data
+
+          releases = fetch_releases()
+          existing_tags = {r.get("tag_name", "") for r in releases if isinstance(r, dict)}
+
+          if call_tag:
+              tag = call_tag
+              version = strip_prefix(call_tag)
+          elif raw_input:
+              version = strip_prefix(raw_input)
+              if not re.match(r'^\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?$', version):
+                  sys.exit(f"Invalid version format: {raw_input}")
+              tag = f"android-v{version}" if raw_input.lower().startswith("android-") else f"v{version}"
+          else:
+              latest_ver = None
+              latest_prefix = "v"
+              for r in releases:
+                  if r.get("draft"):
+                      continue
+                  t = (r.get("tag_name") or "").strip()
+                  m = re.match(r'^(android-v|v|V)?(\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?)$', t)
+                  if m:
+                      latest_prefix = "android-v" if (m.group(1) or "").lower() == "android-v" else "v"
+                      latest_ver = m.group(2)
+                      break
+              if latest_ver is None:
+                  version = read_gradle_version()
+                  tag = f"v{version}"
+              else:
+                  version = bump_version(latest_ver)
+                  tag = f"{latest_prefix}{version}"
+                  while tag in existing_tags:
+                      version = bump_version(version)
+                      tag = f"{latest_prefix}{version}"
+
+          version_code = 100 + run_number
+          print(f"Resolved version={version}, versionCode={version_code}, tag={tag}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"APP_VERSION_NAME={version}\n")
+              env.write(f"APP_VERSION_CODE={version_code}\n")
+              env.write(f"RELEASE_TAG={tag}\n")
+          PY
+
       - name: Prepare release keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -91,11 +189,9 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
-          version=$(grep -m1 'versionName' app/build.gradle.kts | cut -d'"' -f2)
           mkdir -p ../../dist
           apk=$(find app/build/outputs/apk/release -name "*.apk" | head -n1)
-          cp "$apk" "../../dist/StreamTube-Android-${version}.apk"
-          echo "VERSION=$version" >> "$GITHUB_ENV"
+          cp "$apk" "../../dist/StreamTube-Android-${APP_VERSION_NAME}.apk"
           ls -lh "../../dist/"
 
       - name: Verify APK signature
@@ -113,12 +209,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          INPUT_TAG: ${{ inputs.release_tag }}
           PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          tag="${INPUT_TAG:-android-v$VERSION}"
           notes="Android/RELEASE_NOTES.md"
-          args=(--title "Stream Tube for Android $VERSION")
+          args=(--title "Stream Tube for Android $APP_VERSION_NAME")
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             args+=(--target "${{ github.sha }}")
           fi
@@ -130,8 +224,8 @@ jobs:
           else
             args+=(--generate-notes)
           fi
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/* --clobber
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
           else
-            gh release create "$tag" dist/* "${args[@]}"
+            gh release create "$RELEASE_TAG" dist/* "${args[@]}"
           fi

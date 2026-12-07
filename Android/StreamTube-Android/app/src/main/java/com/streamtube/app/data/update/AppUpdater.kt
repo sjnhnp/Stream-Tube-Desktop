@@ -174,7 +174,7 @@ class AppUpdater(
             val url = obj["browser_download_url"]?.jsonPrimitive?.content ?: continue
             if (ALLOWED_REPOS.none { url.startsWith("https://github.com/$it/releases/download/") }) continue
 
-            val version = extractApkVersion(name) ?: tag.trim().trimStart('v', 'V')
+            val version = extractApkVersion(name) ?: tag.trim().removePrefix("android-").trimStart('v', 'V')
             val size = obj["size"]?.jsonPrimitive?.longOrNull ?: 0L
             val sha256 = obj["digest"]?.jsonPrimitive?.content
                 ?.removePrefix("sha256:")
@@ -271,7 +271,7 @@ class AppUpdater(
 
         internal fun extractApkVersion(fileName: String): String? {
             val stem = fileName.removeSuffix(".apk").removeSuffix(".APK")
-            val m = Regex("""(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)""").find(stem)
+            val m = Regex("""(\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?)""").find(stem)
             return m?.groupValues?.getOrNull(1)
         }
 

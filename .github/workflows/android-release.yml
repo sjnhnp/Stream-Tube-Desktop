@@ -25,7 +25,7 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          version=$(grep -m1 'versionName' Android/StreamTube-Android/app/build.gradle.kts | cut -d'"' -f2)
+          version=$(grep -m1 'versionName' Android/StreamTube-Android/app/build.gradle.kts | sed -E 's/.*"([^"]+)"[^"]*$/\1/')
           if [ "$TAG" != "android-v$version" ]; then
             echo "::error::tag $TAG does not match versionName ($version)"
             exit 1
