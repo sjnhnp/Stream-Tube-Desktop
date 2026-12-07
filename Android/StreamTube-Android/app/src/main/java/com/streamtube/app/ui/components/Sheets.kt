@@ -211,9 +211,18 @@ fun DownloadDialog(video: VideoItem, onDismiss: () -> Unit) {
     val s = LocalSettings.current
     val actions = LocalActions.current
     val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
     val qualities = listOf(2160, 1440, 1080, 720, 480, 360, 240, 144)
     var quality by remember { mutableIntStateOf(s.dlQuality) }
     var audio by remember { mutableStateOf(s.dlAudioOnly) }
+    fun startDownload() {
+        scope.launch { c.downloads.enqueue(video, audio, quality) }
+        actions.toast("Download started", "View") { actions.openDownloads() }
+        onDismiss()
+    }
+    val storagePermission = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+    ) { startDownload() }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Download") },
@@ -238,9 +247,13 @@ fun DownloadDialog(video: VideoItem, onDismiss: () -> Unit) {
         },
         confirmButton = {
             TextButton(onClick = {
-                scope.launch { c.downloads.enqueue(video, audio, quality) }
-                actions.toast("Download started", "View") { actions.openDownloads() }
-                onDismiss()
+                if (s.dlPublicFolder && android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q &&
+                    androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.WRITE_EXTERNAL_STORAGE) != android.content.pm.PackageManager.PERMISSION_GRANTED
+                ) {
+                    storagePermission.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                } else {
+                    startDownload()
+                }
             }) { Text("Download") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },

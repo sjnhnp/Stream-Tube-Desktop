@@ -14,6 +14,12 @@ import java.util.concurrent.ConcurrentHashMap
 
 internal val json = Json { ignoreUnknownKeys = true; isLenient = true; explicitNulls = false }
 
+private fun <K, V> lruCache(maxEntries: Int = 400): MutableMap<K, V> = java.util.Collections.synchronizedMap(
+    object : LinkedHashMap<K, V>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?) = size > maxEntries
+    }
+)
+
 internal fun sha256(s: String): String =
     MessageDigest.getInstance("SHA-256").digest(s.toByteArray()).joinToString("") { "%02x".format(it) }
 
@@ -56,7 +62,9 @@ data class SbUserInfo(
 )
 
 class SponsorBlock {
-    private val cache = ConcurrentHashMap<String, List<Segment>>()
+    private val cache = lruCache<String, List<Segment>>()
+
+    fun clearCache() = cache.clear()
 
     /** Segments for [videoId]. Uses the hash-prefix API so the server never sees the video ID. */
     suspend fun segments(server: String, videoId: String): List<Segment> {
@@ -110,7 +118,9 @@ class SponsorBlock {
 data class Votes(val id: String = "", val likes: Long = -1, val dislikes: Long = -1, val rating: Double = 0.0, val viewCount: Long = -1, val deleted: Boolean = false)
 
 class ReturnYouTubeDislike {
-    private val cache = ConcurrentHashMap<String, Votes>()
+    private val cache = lruCache<String, Votes>()
+
+    fun clearCache() = cache.clear()
 
     suspend fun votes(videoId: String): Votes {
         cache[videoId]?.let { return it }
@@ -128,7 +138,9 @@ data class Branding(val title: String?, val thumbnail: String?)
 @Serializable private data class DaBranding(val titles: List<DaTitle> = emptyList(), val thumbnails: List<DaThumb> = emptyList())
 
 class DeArrow {
-    private val cache = ConcurrentHashMap<String, Branding>()
+    private val cache = lruCache<String, Branding>()
+
+    fun clearCache() = cache.clear()
 
     fun cached(videoId: String): Branding? = cache[videoId]
 

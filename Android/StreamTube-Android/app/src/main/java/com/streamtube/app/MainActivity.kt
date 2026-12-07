@@ -45,24 +45,28 @@ class MainActivity : ComponentActivity(), ActivityHooks {
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var orientationListener: OrientationEventListener? = null
     private var fullscreen = false
+    private var everPortrait = false
     private var pipSourceRect: android.graphics.Rect? = null
+
+    private val playerListener = object : Player.Listener {
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            updatePipParams()
+            updateKeepScreenOn()
+        }
+        override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) = updatePipParams()
+    }
 
     override val isInPictureInPicture: Boolean get() = pip
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        everPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
         if (savedInstanceState == null) handleIntent(intent)
         setContent {
             StreamTubeRoot(container, this, links, openPlayer, openDownloads)
         }
-        container.player.player.addListener(object : Player.Listener {
-            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                updatePipParams()
-                updateKeepScreenOn()
-            }
-            override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) = updatePipParams()
-        })
+        container.player.player.addListener(playerListener)
         lifecycleScope.launch {
             container.player.state.collect {
                 updatePipParams()
@@ -105,13 +109,14 @@ class MainActivity : ComponentActivity(), ActivityHooks {
     override fun setFullscreen(on: Boolean, portraitVideo: Boolean) {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         orientationListener?.disable()
+        val allowRotate = container.settings.current.fullscreenRotate && everPortrait
         if (on) {
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
-            if (!portraitVideo) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            if (!portraitVideo && allowRotate) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
             controller.show(WindowInsetsCompat.Type.systemBars())
-            if (fullscreen && resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
+            if (allowRotate && fullscreen && resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
                 // Back to portrait now; follow the sensor again once the phone is held upright,
                 // so it doesn't flip straight back into fullscreen.
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
@@ -211,7 +216,13 @@ class MainActivity : ComponentActivity(), ActivityHooks {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (newConfig.orientation == Configuration.ORIENTATION_PORTRAIT) everPortrait = true
+    }
+
     override fun onDestroy() {
+        container.player.player.removeListener(playerListener)
         runCatching { unregisterReceiver(pipReceiver) }
         orientationListener?.disable()
         controllerFuture?.let { MediaController.releaseFuture(it) }

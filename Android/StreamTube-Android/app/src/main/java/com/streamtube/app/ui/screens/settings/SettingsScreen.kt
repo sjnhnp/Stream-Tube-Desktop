@@ -280,6 +280,7 @@ private fun playerItems(s: AppSettings, e: SettingsEnv): List<PrefItem> {
             optionDescriptions = listOf("A full-width bar above the tabs, with title and buttons", "A small video you can drag, pinch to resize and tuck into the screen edge, like the YouTube app"),
         ) { e.set(K.miniPlayerStyle, miniPlayers[it].first) },
         PrefItem.Toggle("Rotate to fullscreen", "Turning the phone sideways opens fullscreen", "Fullscreen opens only from its button", s.rotateToFullscreen) { e.set(K.rotateToFullscreen, it) },
+        PrefItem.Toggle("Rotate on fullscreen", "Fullscreen turns landscape for wide videos", "Fullscreen keeps the current orientation (best for fixed portrait car screens)", s.fullscreenRotate) { e.set(K.fullscreenRotate, it) },
         PrefItem.Choice("Hide controls after", timeouts.map { "$it seconds" }, timeouts.indexOf(s.controlsTimeoutSec).coerceAtLeast(1)) { e.set(K.controlsTimeoutSec, timeouts[it]) },
         PrefItem.Toggle("Show video title in player", "The title shows in the top corner of the player", "The player shows no title", s.showTitleInPlayer) { e.set(K.showTitleInPlayer, it) },
         PrefItem.Toggle("Seek bar preview thumbnails", "Dragging the seek bar shows a preview frame", "Dragging shows only the time", s.seekbarThumbnails) { e.set(K.seekbarThumbnails, it) },

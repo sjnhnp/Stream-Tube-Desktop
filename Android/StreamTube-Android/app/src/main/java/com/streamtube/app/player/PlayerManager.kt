@@ -110,12 +110,21 @@ class PlayerManager(
     private val sponsorBlock: SponsorBlock,
 ) {
     val trackSelector = DefaultTrackSelector(context)
+    private val lowRam = com.streamtube.app.util.DeviceProfile.isLowRam(context)
 
     val player: ExoPlayer = ExoPlayer.Builder(context, DefaultRenderersFactory(context).setEnableDecoderFallback(true))
         .setTrackSelector(trackSelector)
         .setLoadControl(
             DefaultLoadControl.Builder()
-                .setBufferDurationsMs(15_000, 50_000, 1_000, 2_000)
+                .apply {
+                    if (lowRam) {
+                        setBufferDurationsMs(8_000, 20_000, 1_000, 2_000)
+                        setTargetBufferBytes(12 * 1024 * 1024)
+                        setPrioritizeTimeOverSizeThresholds(false)
+                    } else {
+                        setBufferDurationsMs(15_000, 50_000, 1_000, 2_000)
+                    }
+                }
                 .build()
         )
         .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
@@ -316,7 +325,7 @@ class PlayerManager(
                 current = video, details = null, loading = true, error = null, ended = false, offline = false,
                 segments = emptyList(), skipPrompt = null, qualities = emptyList(), captions = emptyList(),
                 audioTracks = emptyList(), aspectRatio = 16f / 9f, playingQuality = 0,
-                audioOnly = s.audioOnly, loop = it.loop || (s.loop && it.current == null),
+                audioOnly = s.audioOnly, loop = if (it.current?.id == video.id) it.loop else s.loop,
                 selectedQuality = defaultQuality(),
             )
         }
@@ -521,6 +530,15 @@ class PlayerManager(
         _progress.value = Progress()
     }
 
+    /** Releases MediaCodec decoders & buffers without clearing the queue (e.g. before Shorts on low-RAM devices). */
+    fun releaseDecoders() {
+        savePosition()
+        if (player.playbackState != Player.STATE_IDLE) {
+            player.playWhenReady = false
+            player.stop()
+        }
+    }
+
     // -------------------------------------------------------------- tracks
 
     private fun defaultQuality(): Int {
@@ -635,9 +653,11 @@ class PlayerManager(
 
     fun selectAudio(id: String) {
         val g = player.currentTracks.groups.firstOrNull { it.type == C.TRACK_TYPE_AUDIO && it.mediaTrackGroup.id == id } ?: return
+        val indices = (0 until g.mediaTrackGroup.length).filter { g.isTrackSupported(it) }
+        if (indices.isEmpty()) return
         trackSelector.setParameters(
             trackSelector.buildUponParameters().clearOverridesOfType(C.TRACK_TYPE_AUDIO)
-                .addOverride(TrackSelectionOverride(g.mediaTrackGroup, 0))
+                .addOverride(TrackSelectionOverride(g.mediaTrackGroup, indices))
         )
     }
 
@@ -717,7 +737,7 @@ class PlayerManager(
                 val st = _state.value
                 if (player.isPlaying) {
                     checkSegments(player.currentPosition)
-                    if (System.currentTimeMillis() - lastSavedAt > 5_000) savePosition()
+                    if (System.currentTimeMillis() - lastSavedAt > 15_000) savePosition()
                 }
                 if (st.sleepAt in 1..System.currentTimeMillis()) {
                     player.pause()

@@ -154,6 +154,9 @@ interface HistoryDao {
     @Query("SELECT videoId, positionMs, durationSec FROM history")
     fun progress(): Flow<List<ProgressRow>>
 
+    @Query("SELECT videoId FROM history")
+    fun watchedIds(): Flow<List<String>>
+
     @Upsert suspend fun upsert(e: HistoryEntry)
 
     @Query("UPDATE history SET positionMs = :pos WHERE videoId = :id")

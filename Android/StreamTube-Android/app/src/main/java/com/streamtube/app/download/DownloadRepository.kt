@@ -67,7 +67,11 @@ class DownloadRepository(
     /** A URI other apps (and the in-app player) can open. */
     fun uriFor(d: DownloadEntity): Uri? = when {
         d.contentUri != null -> Uri.parse(d.contentUri)
-        d.filePath != null -> androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".files", File(d.filePath))
+        d.filePath != null -> {
+            val file = File(d.filePath)
+            if (!file.exists()) null
+            else runCatching { androidx.core.content.FileProvider.getUriForFile(context, context.packageName + ".files", file) }.getOrNull()
+        }
         else -> null
     }
 

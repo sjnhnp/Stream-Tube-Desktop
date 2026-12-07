@@ -1,13 +1,37 @@
 name: Android
 
 on:
-  workflow_call:
   workflow_dispatch:
-  push:
-    branches: ["main"]
-    paths: ["Android/**", ".github/workflows/android.yml"]
-  pull_request:
-    paths: ["Android/**", ".github/workflows/android.yml"]
+    inputs:
+      run_tests:
+        description: Run Android unit tests before building
+        type: boolean
+        default: true
+      release_tag:
+        description: Release tag (leave empty to use android-v<versionName>)
+        type: string
+        default: ""
+      prerelease:
+        description: Mark release as prerelease
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      run_tests:
+        description: Run Android unit tests before building
+        type: boolean
+        default: true
+      release_tag:
+        description: Release tag to publish
+        type: string
+        default: ""
+      prerelease:
+        description: Mark release as prerelease
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
 
 jobs:
   android:
@@ -27,45 +51,87 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Run Android unit tests
+        if: ${{ inputs.run_tests != false }}
         working-directory: Android/StreamTube-Android
         run: |
           chmod +x gradlew
           ./gradlew testDebugUnitTest --tests "com.streamtube.app.AppUpdaterTest" --tests "com.streamtube.app.LibraryDbTest" --tests "com.streamtube.app.LogicTest" --tests "com.streamtube.app.NewFeaturesTest" --tests "com.streamtube.app.ScreensTest" --tests "com.streamtube.app.AccountSyncTest" --tests "com.streamtube.app.LiveChatTest" --tests "com.streamtube.app.EndScreenTest" --no-daemon
 
-      - name: Decode release keystore
-        if: github.event_name != 'pull_request'
+      - name: Prepare release keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          keystore_path="${{ runner.temp }}/release.jks"
           if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/release.jks"
-            echo "ANDROID_KEYSTORE_PATH=${{ runner.temp }}/release.jks" >> "$GITHUB_ENV"
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore_path"
+            echo "ANDROID_KEYSTORE_PATH=$keystore_path" >> "$GITHUB_ENV"
+            echo "ANDROID_STORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=$SECRET_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=$SECRET_KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret is not set; generating a temporary keystore so the APK is installable. Configure signing secrets to keep signatures consistent across updates."
+            keytool -genkeypair -v \
+              -keystore "$keystore_path" \
+              -storepass "streamtube-ci" \
+              -alias "streamtube" \
+              -keypass "streamtube-ci" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=StreamTube,O=StreamTube,C=US"
+            echo "ANDROID_KEYSTORE_PATH=$keystore_path" >> "$GITHUB_ENV"
+            echo "ANDROID_STORE_PASSWORD=streamtube-ci" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=streamtube" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=streamtube-ci" >> "$GITHUB_ENV"
           fi
 
       - name: Build signed release APK
-        if: github.event_name != 'pull_request'
         working-directory: Android/StreamTube-Android
-        env:
-          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          chmod +x gradlew
           ./gradlew assembleRelease --no-daemon
           version=$(grep -m1 'versionName' app/build.gradle.kts | cut -d'"' -f2)
           mkdir -p ../../dist
           apk=$(find app/build/outputs/apk/release -name "*.apk" | head -n1)
           cp "$apk" "../../dist/StreamTube-Android-${version}.apk"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
           ls -lh "../../dist/"
 
       - name: Verify APK signature
-        if: github.event_name != 'pull_request'
         run: |
           apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
           "$apksigner" verify --verbose dist/StreamTube-Android-*.apk
 
-      - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request'
-        with:
-          name: streamtube-android
-          path: dist/StreamTube-Android-*.apk
-          if-no-files-found: error
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish directly to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          tag="${INPUT_TAG:-android-v$VERSION}"
+          notes="Android/RELEASE_NOTES.md"
+          args=(--title "Stream Tube for Android $VERSION")
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            args+=(--target "${{ github.sha }}")
+          fi
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          if [ -f "$notes" ]; then
+            args+=(--notes-file "$notes")
+          else
+            args+=(--generate-notes)
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* "${args[@]}"
+          fi

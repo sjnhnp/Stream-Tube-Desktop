@@ -154,7 +154,17 @@ fun PlayerControls(
     var seekTick by remember { mutableIntStateOf(0) }
     var holding by remember { mutableStateOf(false) }
     var swipe by remember { mutableStateOf<Pair<ImageVector, Float>?>(null) }
+    var adjustedBrightness by remember { mutableStateOf(false) }
     val step = settings.doubleTapSeekSec
+
+    androidx.compose.runtime.DisposableEffect(fullscreen) {
+        onDispose {
+            if (adjustedBrightness) {
+                setBrightness(context, android.view.WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
+                adjustedBrightness = false
+            }
+        }
+    }
 
     // Auto-hide while playing.
     LaunchedEffect(visible, interaction, state.isPlaying, scrubMs) {
@@ -199,12 +209,16 @@ fun PlayerControls(
                             if (pressed && s.holdForSpeed && latestState.isPlaying && latestState.current?.isLive != true &&
                                 currentEvent.changes.none { it.isConsumed }) {
                                 pendingTap?.cancel()
+                                val prevSpeed = latestState.speed
                                 holding = true
-                                manager.player.setPlaybackSpeed(s.holdSpeed)
-                                visible = false
-                                waitForUpOrCancellation()
-                                holding = false
-                                manager.player.setPlaybackSpeed(latestState.speed.takeIf { it != s.holdSpeed } ?: 1f)
+                                try {
+                                    manager.player.setPlaybackSpeed(s.holdSpeed)
+                                    visible = false
+                                    waitForUpOrCancellation()
+                                } finally {
+                                    holding = false
+                                    manager.player.setPlaybackSpeed(prevSpeed)
+                                }
                             }
                             return@awaitEachGesture
                         }
@@ -253,7 +267,7 @@ fun PlayerControls(
                         var startY = 0f
                         var value = 0f
                         val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-                        val maxVol = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).toFloat()
+                        val maxVol = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).toFloat().coerceAtLeast(1f)
                         detectVerticalDragGestures(
                             onDragStart = { o ->
                                 val w = size.width.toFloat()
@@ -286,6 +300,7 @@ fun PlayerControls(
                                     1 -> {
                                         value = (value - dy / (h * 0.8f)).coerceIn(0.01f, 1f)
                                         setBrightness(context, value)
+                                        adjustedBrightness = true
                                         swipe = Icons.Filled.BrightnessMedium to value
                                     }
                                     2 -> {

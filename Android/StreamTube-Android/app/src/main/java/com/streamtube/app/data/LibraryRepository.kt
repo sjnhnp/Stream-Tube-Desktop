@@ -11,7 +11,11 @@ import com.streamtube.app.data.model.ChannelItem
 import com.streamtube.app.data.model.PlaylistDetails
 import com.streamtube.app.data.model.VideoItem
 import com.streamtube.app.data.prefs.SettingsRepository
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 
 /** Local, account-free library: history, subscriptions, playlists, search history, blocks. */
@@ -22,7 +26,15 @@ class LibraryRepository(private val db: AppDatabase, private val settings: Setti
     val progress: Flow<Map<String, Float>> = db.history().progress().map { rows ->
         rows.filter { it.durationSec > 0 && it.positionMs > 0 }
             .associate { it.videoId to (it.positionMs / 1000f / it.durationSec).coerceIn(0f, 1f) }
-    }
+    }.distinctUntilChanged()
+    val watchedIds: Flow<Set<String>> = db.history().watchedIds().map { it.toHashSet() }.distinctUntilChanged()
+
+    /** Only queries watched video IDs when "Hide watched" is enabled, avoiding redundant Room scans during playback. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val watchedIdsForFilter: Flow<Set<String>> = settings.settings
+        .map { it.hideWatched }
+        .distinctUntilChanged()
+        .flatMapLatest { hide -> if (hide) watchedIds else flowOf(emptySet()) }
 
     suspend fun recordWatch(v: VideoItem) {
         if (!settings.current.saveWatchHistory) return

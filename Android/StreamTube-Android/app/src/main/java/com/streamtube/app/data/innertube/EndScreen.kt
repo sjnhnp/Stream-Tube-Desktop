@@ -30,20 +30,31 @@ data class EndScreenElement(
 
 /** A video's end screen cards (port of the desktop app's parse_endscreen). */
 object EndScreen {
+    private val cache: MutableMap<String, List<EndScreenElement>> = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<String, List<EndScreenElement>>(32, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<EndScreenElement>>?) = size > 50
+        }
+    )
+
+    fun clearCache() = cache.clear()
+
     /**
      * Read from the watch page, which carries the player response with its end screen;
      * the player API itself refuses requests without a proof-of-origin token.
      */
     suspend fun fetch(videoId: String): List<EndScreenElement> = withContext(Dispatchers.IO) {
+        cache[videoId]?.let { return@withContext it }
+        val hl = java.net.URLEncoder.encode(InnerTube.language, "UTF-8")
+        val gl = java.net.URLEncoder.encode(InnerTube.region, "UTF-8")
         val req = Request.Builder()
-            .url("https://www.youtube.com/watch?v=$videoId&hl=${InnerTube.language}&gl=${InnerTube.region}&has_verified=1&bpctr=9999999999")
+            .url("https://www.youtube.com/watch?v=$videoId&hl=$hl&gl=$gl&has_verified=1&bpctr=9999999999")
             .header("User-Agent", Http.BROWSER_UA)
             .header("Accept-Language", InnerTube.language)
             .header("Cookie", "CONSENT=YES+1; SOCS=CAI")
             .build()
         val html = Http.client.newCall(req).execute().use { if (it.isSuccessful) it.body.string() else "" }
         val json = extractObject(html, "ytInitialPlayerResponse") ?: return@withContext emptyList()
-        parse(InnerTube.parse(json))
+        parse(InnerTube.parse(json)).also { cache[videoId] = it }
     }
 
     /** The JSON object assigned to [name] in a page's script, found by matching braces outside strings. */

@@ -188,8 +188,34 @@ class ShortsViewModel(private val c: AppContainer, session: ShortsSession?) : Vi
 }
 
 /** Plays one Short at a time on its own player, so the main player keeps its queue. */
-private class ShortsPlayer(private val c: AppContainer) {
-    val player: ExoPlayer = ExoPlayer.Builder(c.context).build().apply { repeatMode = Player.REPEAT_MODE_ONE }
+private class ShortsPlayer(private val c: AppContainer, lowRam: Boolean) {
+    val player: ExoPlayer = ExoPlayer.Builder(
+        c.context,
+        androidx.media3.exoplayer.DefaultRenderersFactory(c.context).setEnableDecoderFallback(true),
+    )
+        .setLoadControl(
+            androidx.media3.exoplayer.DefaultLoadControl.Builder()
+                .apply {
+                    if (lowRam) {
+                        setBufferDurationsMs(4_000, 10_000, 500, 1_000)
+                        setTargetBufferBytes(6 * 1024 * 1024)
+                        setPrioritizeTimeOverSizeThresholds(false)
+                    } else {
+                        setBufferDurationsMs(8_000, 25_000, 500, 1_000)
+                    }
+                }
+                .build(),
+        )
+        .setAudioAttributes(
+            androidx.media3.common.AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .build(),
+            true,
+        )
+        .setHandleAudioBecomingNoisy(true)
+        .build()
+        .apply { repeatMode = Player.REPEAT_MODE_ONE }
     var currentId: String? = null
 
     suspend fun load(v: VideoItem): VideoDetails {
@@ -224,7 +250,8 @@ fun ShortsScreen(session: ShortsSession?) {
     val items by vm.items.collectAsState()
     val loading by vm.loading.collectAsState()
     val error by vm.error.collectAsState()
-    val shorts = remember(c) { ShortsPlayer(c) }
+    val lowRam = remember(c) { com.streamtube.app.util.DeviceProfile.isLowRam(c.context) }
+    val shorts = remember(c, lowRam) { ShortsPlayer(c, lowRam) }
     var commentsFor by remember { mutableStateOf<VideoItem?>(null) }
     var descriptionFor by remember { mutableStateOf<VideoItem?>(null) }
 
@@ -241,8 +268,22 @@ fun ShortsScreen(session: ShortsSession?) {
     }
 
     DisposableEffect(Unit) {
-        if (c.player.player.isPlaying) c.player.player.pause()
+        if (c.isPlayerInitialized()) {
+            if (lowRam) c.player.releaseDecoders()
+            else if (c.player.player.isPlaying) c.player.player.pause()
+        }
         onDispose { shorts.release() }
+    }
+
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, shorts) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP && shorts.player.isPlaying) {
+                shorts.player.pause()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
@@ -272,7 +313,7 @@ fun ShortsScreen(session: ShortsSession?) {
                     shorts.player.addListener(l)
                     onDispose { shorts.player.removeListener(l) }
                 }
-                VerticalPager(pager, Modifier.fillMaxSize(), beyondViewportPageCount = 1, key = { items[it].id }) { page ->
+                VerticalPager(pager, Modifier.fillMaxSize(), beyondViewportPageCount = if (lowRam) 0 else 1, key = { items[it].id }) { page ->
                     ShortPage(items[page], active = pager.currentPage == page, shorts = shorts, onComments = { commentsFor = it }, onDescription = { descriptionFor = it })
                 }
             }

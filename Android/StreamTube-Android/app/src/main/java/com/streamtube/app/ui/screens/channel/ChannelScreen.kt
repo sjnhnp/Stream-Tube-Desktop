@@ -120,8 +120,8 @@ class ChannelViewModel(private val c: AppContainer, private val url: String) : V
     val subscribed = c.library.isSubscribed(url).stateIn(viewModelScope, SharingStarted.Eagerly, false)
     val blocked = c.library.blocked.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val progress = c.library.progress.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
-    val filter = combine(c.settings.settings, c.library.history) { s, history ->
-        ContentFilter(s, emptySet(), history.map { it.videoId }.toSet())
+    val filter = combine(c.settings.settings, c.library.watchedIdsForFilter) { s, watched ->
+        ContentFilter(s, emptySet(), watched)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
     private val pagers = HashMap<String, Pager<ContentItem>>()
     private val _home = MutableStateFlow(HomeState())

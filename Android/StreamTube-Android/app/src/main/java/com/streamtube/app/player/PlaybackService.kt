@@ -31,8 +31,12 @@ class PlaybackService : MediaSessionService() {
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = session
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        val container = (application as StreamTubeApp).container
         val p = session?.player
-        if (p == null || !p.playWhenReady || p.mediaItemCount == 0) stopSelf()
+        if (p == null || !p.playWhenReady || p.mediaItemCount == 0 || !container.settings.current.backgroundPlay) {
+            p?.pause()
+            stopSelf()
+        }
     }
 
     override fun onDestroy() {

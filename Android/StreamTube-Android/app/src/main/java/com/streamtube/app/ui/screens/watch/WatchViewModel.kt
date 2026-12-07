@@ -103,7 +103,8 @@ class WatchViewModel(private val c: AppContainer) : ViewModel() {
         viewModelScope.launch {
             c.player.state.map { it.details }.distinctUntilChanged { a, b -> a?.id == b?.id }.collect { d ->
                 _cues.value = emptyList()
-                val track = d?.let { CallsToAction.pickTrack(it.captions) } ?: return@collect
+                if (d == null || d.isLive || c.player.state.value.offline || d.durationSec > 7200) return@collect
+                val track = CallsToAction.pickTrack(d.captions) ?: return@collect
                 _cues.value = runCatching { CallsToAction.load(track) }.getOrDefault(emptyList())
             }
         }

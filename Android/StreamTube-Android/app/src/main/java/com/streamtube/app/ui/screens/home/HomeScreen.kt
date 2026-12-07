@@ -69,6 +69,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 
@@ -94,8 +95,8 @@ class HomeViewModel(private val c: AppContainer) : ViewModel() {
     /** Kept here so each chip keeps its scroll position while other tabs are open. */
     val gridStates = HashMap<HomeTab, androidx.compose.foundation.lazy.grid.LazyGridState>()
 
-    val filter = combine(c.settings.settings, c.library.blocked, c.library.history) { s, blocked, history ->
-        ContentFilter(s, blocked.map { it.url }.toSet(), history.map { it.videoId }.toSet())
+    val filter = combine(c.settings.settings, c.library.blocked, c.library.watchedIdsForFilter) { s, blocked, watched ->
+        ContentFilter(s, blocked.map { it.url }.toSet(), watched)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val progress = c.library.progress.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
@@ -209,8 +210,10 @@ fun HomeScreen() {
     LaunchedEffect(lifecycle) {
         lifecycle.lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.RESUMED) { vm.refreshIfWatchedSince() }
     }
-    val playing by c.player.state.collectAsState()
-    LaunchedEffect(playing.current?.id) { if (playing.current == null) vm.refreshIfWatchedSince() }
+    val playingId by remember(c) {
+        c.player.state.map { it.current?.id }.distinctUntilChanged()
+    }.collectAsState(null)
+    LaunchedEffect(playingId) { if (playingId == null) vm.refreshIfWatchedSince() }
     com.streamtube.app.ui.OnTabReselect(com.streamtube.app.ui.HomeRoute) {
         val g = gridStates[tab]
         if (g == null || (g.firstVisibleItemIndex == 0 && g.firstVisibleItemScrollOffset == 0)) vm.pager(tab).load(refresh = true)

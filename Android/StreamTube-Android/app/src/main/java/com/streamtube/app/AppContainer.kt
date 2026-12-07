@@ -32,7 +32,18 @@ class AppContainer(val context: Context) {
     val sponsorBlock = SponsorBlock()
     val dislikes = ReturnYouTubeDislike()
     val deArrow = DeArrow()
-    val player by lazy { PlayerManager(context, scope, youtube, library, settings, sponsorBlock) }
+    private val playerLazy = lazy { PlayerManager(context, scope, youtube, library, settings, sponsorBlock) }
+    val player: PlayerManager get() = playerLazy.value
+    fun isPlayerInitialized(): Boolean = playerLazy.isInitialized()
+
+    fun clearMemoryCaches() {
+        youtube.clearCaches()
+        sponsorBlock.clearCache()
+        dislikes.clearCache()
+        deArrow.clearCache()
+        com.streamtube.app.data.innertube.EndScreen.clearCache()
+        com.streamtube.app.ui.screens.watch.clearStoryboardCache()
+    }
     val downloads = DownloadRepository(context, db, settings)
     val engagement = com.streamtube.app.data.Engagement(this)
     val accountSync = com.streamtube.app.data.account.AccountSync(account, library)
@@ -40,12 +51,23 @@ class AppContainer(val context: Context) {
 
     init {
         scope.launch {
-            settings.settings.collect { s ->
-                NetworkOptions.ipv4Only = s.ipv4Only
-                NetworkOptions.proxyType = s.proxyType
-                NetworkOptions.proxyHost = s.proxyHost
-                NetworkOptions.proxyPort = s.proxyPort
-            }
+            var initialized = false
+            settings.settings.map { listOf(it.ipv4Only, it.proxyType, it.proxyHost, it.proxyPort) }
+                .distinctUntilChanged().collect {
+                    val s = settings.current
+                    val changed = initialized && (
+                        NetworkOptions.ipv4Only != s.ipv4Only ||
+                            NetworkOptions.proxyType != s.proxyType ||
+                            NetworkOptions.proxyHost != s.proxyHost ||
+                            NetworkOptions.proxyPort != s.proxyPort
+                        )
+                    NetworkOptions.ipv4Only = s.ipv4Only
+                    NetworkOptions.proxyType = s.proxyType
+                    NetworkOptions.proxyHost = s.proxyHost
+                    NetworkOptions.proxyPort = s.proxyPort
+                    initialized = true
+                    if (changed) com.streamtube.app.data.net.Http.evictConnections()
+                }
         }
         scope.launch {
             settings.settings.map { it.contentLanguage to it.region }.distinctUntilChanged().collect { (lang, region) ->
@@ -56,7 +78,7 @@ class AppContainer(val context: Context) {
         }
         scope.launch {
             settings.settings.map { listOf(it.preferredCodec, it.forceOriginalAudio, it.captionsByDefault, it.captionLanguage) }
-                .distinctUntilChanged().collect { player.applyTrackPreferences() }
+                .distinctUntilChanged().collect { if (playerLazy.isInitialized()) player.applyTrackPreferences() }
         }
         // Signing in (either way) brings the account's subscriptions and history in; so does each start.
         scope.launch {
@@ -68,7 +90,9 @@ class AppContainer(val context: Context) {
             }
         }
         scope.launch {
-            if (settings.current.sbUserId.isBlank()) settings.set(K.sbUserId, SponsorBlock.newUserId())
+            settings.edit { prefs ->
+                if (prefs[K.sbUserId].isNullOrBlank()) prefs[K.sbUserId] = SponsorBlock.newUserId()
+            }
         }
     }
 }

@@ -114,6 +114,7 @@ data class AppSettings(
     val seekbarThumbnails: Boolean = true,
     val seekbarChapters: Boolean = true,
     val rotateToFullscreen: Boolean = true,
+    val fullscreenRotate: Boolean = true,
     val controlsTimeoutSec: Int = 3,
     val showTitleInPlayer: Boolean = true,
     val miniPlayerStyle: String = "classic",
@@ -213,6 +214,7 @@ object K {
     val seekbarThumbnails = booleanPreferencesKey("seekbar_thumbnails")
     val seekbarChapters = booleanPreferencesKey("seekbar_chapters")
     val rotateToFullscreen = booleanPreferencesKey("rotate_fullscreen")
+    val fullscreenRotate = booleanPreferencesKey("fullscreen_rotate")
     val controlsTimeoutSec = intPreferencesKey("controls_timeout")
     val showTitleInPlayer = booleanPreferencesKey("show_title_player")
     val miniPlayerStyle = stringPreferencesKey("mini_player_style")
@@ -262,7 +264,7 @@ fun decodeSbActions(s: String?): Map<String, SegmentAction> {
     return base
 }
 
-fun Preferences.toSettings(): AppSettings {
+fun Preferences.toSettings(lowRam: Boolean = false, fixedOrientation: Boolean = false): AppSettings {
     val d = AppSettings()
     return AppSettings(
         theme = this[K.theme] ?: d.theme,
@@ -291,16 +293,16 @@ fun Preferences.toSettings(): AppSettings {
         hideChapters = this[K.hideChapters] ?: d.hideChapters,
         blockedKeywords = this[K.blockedKeywords] ?: d.blockedKeywords,
         dislikedVideos = this[K.dislikedVideos] ?: d.dislikedVideos,
-        qualityWifi = this[K.qualityWifi] ?: d.qualityWifi,
+        qualityWifi = this[K.qualityWifi] ?: if (lowRam) 720 else d.qualityWifi,
         qualityMobile = this[K.qualityMobile] ?: d.qualityMobile,
         rememberQuality = this[K.rememberQuality] ?: d.rememberQuality,
         lastQuality = this[K.lastQuality] ?: d.lastQuality,
-        preferredCodec = this[K.preferredCodec] ?: d.preferredCodec,
+        preferredCodec = this[K.preferredCodec] ?: if (lowRam) "h264" else d.preferredCodec,
         audioOnly = this[K.audioOnly] ?: d.audioOnly,
         defaultSpeed = this[K.defaultSpeed] ?: d.defaultSpeed,
         rememberSpeedPerChannel = this[K.rememberSpeedPerChannel] ?: d.rememberSpeedPerChannel,
         autoplayNext = this[K.autoplayNext] ?: d.autoplayNext,
-        showEndScreens = this[K.showEndScreens] ?: d.showEndScreens,
+        showEndScreens = this[K.showEndScreens] ?: if (lowRam) false else d.showEndScreens,
         loop = this[K.loop] ?: d.loop,
         resumePlayback = this[K.resumePlayback] ?: d.resumePlayback,
         backgroundPlay = this[K.backgroundPlay] ?: d.backgroundPlay,
@@ -313,9 +315,10 @@ fun Preferences.toSettings(): AppSettings {
         captionLanguage = this[K.captionLanguage] ?: d.captionLanguage,
         captionScale = this[K.captionScale] ?: d.captionScale,
         captionBackground = this[K.captionBackground] ?: d.captionBackground,
-        seekbarThumbnails = this[K.seekbarThumbnails] ?: d.seekbarThumbnails,
+        seekbarThumbnails = this[K.seekbarThumbnails] ?: if (lowRam) false else d.seekbarThumbnails,
         seekbarChapters = this[K.seekbarChapters] ?: d.seekbarChapters,
-        rotateToFullscreen = this[K.rotateToFullscreen] ?: d.rotateToFullscreen,
+        rotateToFullscreen = this[K.rotateToFullscreen] ?: if (fixedOrientation) false else d.rotateToFullscreen,
+        fullscreenRotate = this[K.fullscreenRotate] ?: if (fixedOrientation) false else d.fullscreenRotate,
         controlsTimeoutSec = this[K.controlsTimeoutSec] ?: d.controlsTimeoutSec,
         showTitleInPlayer = this[K.showTitleInPlayer] ?: d.showTitleInPlayer,
         miniPlayerStyle = this[K.miniPlayerStyle] ?: d.miniPlayerStyle,
@@ -355,12 +358,14 @@ fun Preferences.toSettings(): AppSettings {
 
 class SettingsRepository(private val context: Context, scope: CoroutineScope) {
     private val store get() = context.dataStore
+    private val lowRam = com.streamtube.app.util.DeviceProfile.isLowRam(context)
+    private val fixedOrientation = com.streamtube.app.util.DeviceProfile.prefersFixedOrientation(context)
 
     /** Read once at start so the first frame already has the right theme. */
-    private val initial: AppSettings = runBlocking { store.data.first().toSettings() }
+    private val initial: AppSettings = runBlocking { store.data.first().toSettings(lowRam, fixedOrientation) }
 
     val settings: StateFlow<AppSettings> =
-        store.data.map { it.toSettings() }.stateIn(scope, SharingStarted.Eagerly, initial)
+        store.data.map { it.toSettings(lowRam, fixedOrientation) }.stateIn(scope, SharingStarted.Eagerly, initial)
 
     val current: AppSettings get() = settings.value
 
@@ -389,6 +394,7 @@ class SettingsRepository(private val context: Context, scope: CoroutineScope) {
     suspend fun snapshot(): Map<String, Any> = store.data.first().asMap().mapKeys { it.key.name }
 
     suspend fun restore(values: Map<String, Any?>) {
+        val httpsServerKeys = setOf(K.sbServer.name, K.daServer.name, K.daThumbServer.name)
         store.edit { prefs ->
             for ((name, v) in values) {
                 when (v) {
@@ -396,7 +402,10 @@ class SettingsRepository(private val context: Context, scope: CoroutineScope) {
                     is Int -> prefs[intPreferencesKey(name)] = v
                     is Long -> prefs[longPreferencesKey(name)] = v
                     is Float -> prefs[floatPreferencesKey(name)] = v
-                    is String -> prefs[stringPreferencesKey(name)] = v
+                    is String -> {
+                        if (name in httpsServerKeys && !v.startsWith("https://", ignoreCase = true)) continue
+                        prefs[stringPreferencesKey(name)] = v
+                    }
                     is Set<*> -> prefs[stringSetPreferencesKey(name)] = v.filterIsInstance<String>().toSet()
                 }
             }

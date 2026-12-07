@@ -76,8 +76,8 @@ class SubscriptionsViewModel(private val c: AppContainer) : ViewModel() {
     val subscriptions = c.library.subscriptions.stateIn(viewModelScope, SharingStarted.Eagerly, null)
     val feed = c.feed.feed.stateIn(viewModelScope, SharingStarted.Eagerly, null)
     val progress = c.library.progress.stateIn(viewModelScope, SharingStarted.Eagerly, emptyMap())
-    val filter = combine(c.settings.settings, c.library.blocked, c.library.history) { s, blocked, history ->
-        ContentFilter(s, blocked.map { it.url }.toSet(), history.map { it.videoId }.toSet())
+    val filter = combine(c.settings.settings, c.library.blocked, c.library.watchedIdsForFilter) { s, blocked, watched ->
+        ContentFilter(s, blocked.map { it.url }.toSet(), watched)
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val grid = androidx.compose.foundation.lazy.grid.LazyGridState()

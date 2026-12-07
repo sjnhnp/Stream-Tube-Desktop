@@ -43,6 +43,7 @@ import coil3.SingletonImageLoader
 import coil3.request.ImageRequest
 import coil3.request.SuccessResult
 import coil3.request.allowHardware
+import coil3.request.allowRgb565
 import coil3.toBitmap
 import com.streamtube.app.data.model.Chapter
 import com.streamtube.app.data.model.StoryboardSet
@@ -76,7 +77,7 @@ fun Seekbar(
     Canvas(
         modifier
             .fillMaxWidth()
-            .height(24.dp)
+            .height(36.dp)
             .pointerInput(Unit) {
                 detectTapGestures { o -> onSeek((o.x / size.width * latestDur).toLong().coerceIn(0, latestDur)) }
             }
@@ -157,7 +158,14 @@ fun ScrubPreview(
     }
 }
 
+private const val MAX_STORYBOARD_SHEETS = 6
+private val sheetOrder = ArrayDeque<String>()
 private val sheetCache = mutableStateMapOf<String, ImageBitmap>()
+
+internal fun clearStoryboardCache() {
+    sheetCache.clear()
+    sheetOrder.clear()
+}
 
 @Composable
 private fun StoryboardFrame(board: StoryboardSet, positionMs: Long, modifier: Modifier) {
@@ -169,11 +177,16 @@ private fun StoryboardFrame(board: StoryboardSet, positionMs: Long, modifier: Mo
     val context = LocalContext.current
     val image by produceState(url?.let { sheetCache[it] }, url) {
         if (url == null || sheetCache[url] != null) { value = url?.let { sheetCache[it] }; return@produceState }
-        val req = ImageRequest.Builder(context).data(url).allowHardware(false).build()
+        val req = ImageRequest.Builder(context).data(url).allowHardware(false).allowRgb565(true).build()
         val r = SingletonImageLoader.get(context).execute(req)
         if (r is SuccessResult) {
             val bmp = r.image.toBitmap().asImageBitmap()
+            sheetOrder.remove(url)
+            sheetOrder.addLast(url)
             sheetCache[url] = bmp
+            while (sheetOrder.size > MAX_STORYBOARD_SHEETS) {
+                sheetCache.remove(sheetOrder.removeFirst())
+            }
             value = bmp
         }
     }

@@ -76,7 +76,9 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
             val ext = if (audioFile) "m4a" else "mp4"
             val mime = if (audioFile) "audio/mp4" else "video/mp4"
             val merged = File(work, "out.$ext")
-            if (muxed != null) files[0].copyTo(merged, overwrite = true) else mux(files, merged)
+            if (muxed != null) files[0].copyTo(merged, overwrite = true) else withContext(Dispatchers.IO) {
+                mux(files, merged) { ensureActive() }
+            }
 
             val name = DownloadRepository.sanitize(details.title) + " [" + details.id + "].$ext"
             val (path, uri) = publish(merged, name, mime)
@@ -153,11 +155,12 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
         }
     }
 
-    private fun mux(inputs: List<File>, out: File) {
+    private fun mux(inputs: List<File>, out: File, checkCancelled: () -> Unit = {}) {
         val muxer = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         val extractors = mutableListOf<Pair<MediaExtractor, Int>>()
         try {
             for (f in inputs) {
+                checkCancelled()
                 val ex = MediaExtractor().apply { setDataSource(f.absolutePath) }
                 for (t in 0 until ex.trackCount) {
                     val fmt = ex.getTrackFormat(t)
@@ -170,10 +173,11 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
                 }
             }
             muxer.start()
-            val buffer = ByteBuffer.allocate(4 * 1024 * 1024)
+            val buffer = ByteBuffer.allocateDirect(2 * 1024 * 1024)
             val info = MediaCodec.BufferInfo()
             for ((ex, track) in extractors) {
                 while (true) {
+                    checkCancelled()
                     buffer.clear()
                     val size = ex.readSampleData(buffer, 0)
                     if (size < 0) break
@@ -189,15 +193,25 @@ class DownloadWorker(context: Context, params: WorkerParameters) : CoroutineWork
         }
     }
 
-    /** Moves the finished file to Downloads/StreamTube, or the app's own folder before Android 10. */
+    /** Moves the finished file to Downloads/Stream Tube, or the app's own folder if public storage is unavailable. */
     private fun publish(file: File, name: String, mime: String): Pair<String?, String?> {
         val ctx = applicationContext
-        if (container.settings.current.dlPublicFolder && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val uri = DownloadRepository.publicOutput(ctx, name, mime)
-            if (uri != null) {
-                ctx.contentResolver.openOutputStream(uri)?.use { os -> file.inputStream().use { it.copyTo(os) } }
-                ctx.contentResolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
-                return null to uri.toString()
+        if (container.settings.current.dlPublicFolder) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val uri = DownloadRepository.publicOutput(ctx, name, mime)
+                if (uri != null) {
+                    ctx.contentResolver.openOutputStream(uri)?.use { os -> file.inputStream().use { it.copyTo(os) } }
+                    ctx.contentResolver.update(uri, ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }, null, null)
+                    return null to uri.toString()
+                }
+            } else if (androidx.core.content.ContextCompat.checkSelfPermission(ctx, android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                @Suppress("DEPRECATION")
+                val publicDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Stream Tube")
+                if (publicDir.exists() || publicDir.mkdirs()) {
+                    val dest = File(publicDir, name)
+                    val copied = runCatching { file.copyTo(dest, overwrite = true) }.isSuccess
+                    if (copied) return dest.absolutePath to null
+                }
             }
         }
         val dir = File(ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: ctx.filesDir, "Stream Tube").apply { mkdirs() }

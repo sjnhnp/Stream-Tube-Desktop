@@ -55,28 +55,40 @@ object Http {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0"
 
     @Volatile private var cacheDir: File? = null
+    @Volatile private var cacheBytes: Long = 32L * 1024 * 1024
 
-    fun init(cacheDir: File) {
+    fun init(cacheDir: File, lowRam: Boolean = false) {
         this.cacheDir = cacheDir
+        this.cacheBytes = if (lowRam) 10L * 1024 * 1024 else 32L * 1024 * 1024
     }
 
-    /** Client for API calls (YouTube, SponsorBlock, DeArrow, RYD). */
-    val client: OkHttpClient by lazy {
+    private val clientLazy = lazy {
         OkHttpClient.Builder()
             .dns(SettingsDns)
             .proxySelector(SettingsProxySelector)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
-            .apply { cacheDir?.let { cache(Cache(File(it, "http"), 32L * 1024 * 1024)) } }
+            .apply { cacheDir?.let { cache(Cache(File(it, "http"), cacheBytes)) } }
             .build()
     }
 
-    /** Client for media and downloads: same network options, longer timeouts, no cache. */
-    val mediaClient: OkHttpClient by lazy {
+    /** Client for API calls (YouTube, SponsorBlock, DeArrow, RYD). */
+    val client: OkHttpClient get() = clientLazy.value
+
+    private val mediaClientLazy = lazy {
         client.newBuilder()
             .cache(null)
             .readTimeout(60, TimeUnit.SECONDS)
             .build()
+    }
+
+    /** Client for media and downloads: same network options, longer timeouts, no cache. */
+    val mediaClient: OkHttpClient get() = mediaClientLazy.value
+
+    /** Drops pooled connections so changed proxy / IPv4 settings apply immediately. */
+    fun evictConnections() {
+        if (clientLazy.isInitialized()) clientLazy.value.connectionPool.evictAll()
+        if (mediaClientLazy.isInitialized()) mediaClientLazy.value.connectionPool.evictAll()
     }
 }

@@ -69,6 +69,7 @@ class CommentsController(private val scope: CoroutineScope, private val c: AppCo
         val s = _state.value
         if (!refresh && (s.loaded || s.loading)) return
         job?.cancel()
+        timedJob?.cancel()
         _state.update { it.copy(loading = it.items.isEmpty(), error = null, moreError = null, signedIn = c.account.signedIn) }
         job = scope.launch {
             try {
@@ -160,6 +161,7 @@ class CommentsController(private val scope: CoroutineScope, private val c: AppCo
         val token = (if (sort == CommentSort.Newest) sortNew else sortTop) ?: run { load(refresh = true); return }
         listOrder = sort
         job?.cancel()
+        timedJob?.cancel()
         _replies.value = emptyMap()
         _state.update { it.copy(loading = true, items = emptyList(), error = null, moreError = null, endReached = false) }
         job = scope.launch {
@@ -167,7 +169,7 @@ class CommentsController(private val scope: CoroutineScope, private val c: AppCo
                 val page = YouTubeWeb.comments(token, listAuth)
                 next = page.continuation
                 createParams = page.createParams ?: createParams
-                _state.update { it.copy(items = page.comments, loading = false, loaded = true, endReached = page.continuation == null) }
+                _state.update { it.copy(items = page.comments.distinctBy { x -> x.id }, loading = false, loaded = true, endReached = page.continuation == null) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

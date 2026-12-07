@@ -75,7 +75,11 @@ class YouTubeRepository {
     private val detailsCache = object : LinkedHashMap<String, Pair<Long, VideoDetails>>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, VideoDetails>>?) = size > 40
     }
-    private val channelAvatarCache = ConcurrentHashMap<String, String>()
+    private val channelAvatarCache: MutableMap<String, String> = java.util.Collections.synchronizedMap(
+        object : LinkedHashMap<String, String>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) = size > 500
+        }
+    )
 
     fun setLocale(language: String, country: String) {
         val loc = if (language.isBlank()) Localization.DEFAULT else Localization.fromLocalizationCode(language).orElse(Localization.DEFAULT)
@@ -180,6 +184,13 @@ class YouTubeRepository {
 
     fun knownAvatar(channelUrl: String): String? = channelAvatarCache[channelUrl]
 
+    fun clearCaches() {
+        synchronized(detailsCache) { detailsCache.clear() }
+        channelAvatarCache.clear()
+        avatarMisses.clear()
+    }
+
+    private val avatarScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO)
     private val avatarGate = kotlinx.coroutines.sync.Semaphore(4)
     private val avatarMisses = ConcurrentHashMap<String, Long>()
     private val avatarLoads = ConcurrentHashMap<String, kotlinx.coroutines.Deferred<String?>>()
@@ -191,13 +202,22 @@ class YouTubeRepository {
     suspend fun channelAvatar(channelUrl: String): String? {
         if (channelUrl.isBlank()) return null
         channelAvatarCache[channelUrl]?.let { return it }
-        if ((avatarMisses[channelUrl] ?: 0L) > System.currentTimeMillis() - 10 * 60_000L) return null
+        val now = System.currentTimeMillis()
+        if ((avatarMisses[channelUrl] ?: 0L) > now - 10 * 60_000L) return null
         val load = avatarLoads.getOrPut(channelUrl) {
-            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).async {
-                avatarGate.withPermit {
-                    runCatching { com.streamtube.app.data.innertube.YouTubeWeb.channelAvatar(channelUrl) }.getOrNull()
-                }.also { a ->
-                    if (a != null) channelAvatarCache[channelUrl] = a else avatarMisses[channelUrl] = System.currentTimeMillis()
+            avatarScope.async {
+                try {
+                    avatarGate.withPermit {
+                        runCatching { com.streamtube.app.data.innertube.YouTubeWeb.channelAvatar(channelUrl) }.getOrNull()
+                    }.also { a ->
+                        if (a != null) {
+                            channelAvatarCache[channelUrl] = a
+                        } else {
+                            if (avatarMisses.size > 500) avatarMisses.entries.removeIf { it.value <= now - 10 * 60_000L }
+                            avatarMisses[channelUrl] = now
+                        }
+                    }
+                } finally {
                     avatarLoads.remove(channelUrl)
                 }
             }
