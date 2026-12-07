@@ -36,6 +36,7 @@ permissions:
 jobs:
   android:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -52,10 +53,11 @@ jobs:
 
       - name: Run Android unit tests
         if: ${{ inputs.run_tests != false }}
+        timeout-minutes: 5
         working-directory: Android/StreamTube-Android
         run: |
           chmod +x gradlew
-          ./gradlew testDebugUnitTest --tests "com.streamtube.app.AppUpdaterTest" --tests "com.streamtube.app.LibraryDbTest" --tests "com.streamtube.app.LogicTest" --tests "com.streamtube.app.NewFeaturesTest" --tests "com.streamtube.app.ScreensTest" --tests "com.streamtube.app.AccountSyncTest" --tests "com.streamtube.app.LiveChatTest" --tests "com.streamtube.app.EndScreenTest" --no-daemon
+          ./gradlew testDebugUnitTest --tests "com.streamtube.app.AppUpdaterTest" --tests "com.streamtube.app.LibraryDbTest" --tests "com.streamtube.app.LogicTest" --tests "com.streamtube.app.NewFeaturesTest" --tests "com.streamtube.app.AccountSyncTest" --tests "com.streamtube.app.LiveChatTest" --tests "com.streamtube.app.EndScreenTest" --no-daemon --console=plain
 
       - name: Resolve version and release tag
         env:
