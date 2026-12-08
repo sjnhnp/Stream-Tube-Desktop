@@ -14,10 +14,10 @@ AppId={{6F1D7C1E-5B7A-4C1D-9A55-2E7A0C3B9F41}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
-AppPublisher=Avaneesh Inamdar
-AppPublisherURL=https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop
-AppSupportURL=https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/issues
-AppUpdatesURL=https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/releases
+AppPublisher=Avaneesh Inamdar (sjnhnp fork)
+AppPublisherURL=https://github.com/sjnhnp/Stream-Tube-Desktop
+AppSupportURL=https://github.com/sjnhnp/Stream-Tube-Desktop/issues
+AppUpdatesURL=https://github.com/sjnhnp/Stream-Tube-Desktop/releases
 ; per-user install: no admin prompt, and the in-app updater can replace files
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\{#AppName}
@@ -73,7 +73,11 @@ Root: HKCU; Subkey: "Software\Classes\streamtube\shell\open\command"; ValueType:
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall runascurrentuser
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{app}"
+; Only remove installer-owned subdirectories/files and the app folder if empty,
+; never recursively wiping unrelated files if the user chose a shared install folder.
+Type: filesandordirs; Name: "{app}\vulkan"
+Type: files; Name: "{app}\streamtube.portable"
+Type: dirifempty; Name: "{app}"
 
 [Code]
 function IsPortableUpdate: Boolean;

@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=APP_VERSION");
     // application icon (resource id 1 is what the window and taskbar use)
     #[cfg(windows)]
     {

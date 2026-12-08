@@ -43,17 +43,39 @@ pub fn prefetch(video_id: &str) {
 }
 
 /// Prefetches after the pointer rests on a thumbnail for a moment.
+/// Uses a single debouncer thread instead of spawning a sleeping OS thread per hover.
 pub fn prefetch_on_hover(video_id: &str) {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    let id = video_id.to_string();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        if SEQ.load(Ordering::SeqCst) == seq {
-            prefetch(&id);
-        }
+    use parking_lot::{Condvar, Mutex};
+    use std::sync::{Arc, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static STATE: OnceLock<Arc<(Mutex<Option<(String, Instant)>>, Condvar)>> = OnceLock::new();
+    let pair = STATE.get_or_init(|| {
+        let pair = Arc::new((Mutex::new(None::<(String, Instant)>), Condvar::new()));
+        let worker = pair.clone();
+        let _ = std::thread::Builder::new().name("hover-prefetch".into()).spawn(move || {
+            let (lock, cv) = &*worker;
+            let mut pending = lock.lock();
+            loop {
+                let Some((_, due)) = pending.as_ref() else {
+                    cv.wait(&mut pending);
+                    continue;
+                };
+                let now = Instant::now();
+                if *due > now {
+                    cv.wait_for(&mut pending, *due - now);
+                    continue;
+                }
+                let Some((id, _)) = pending.take() else { continue };
+                drop(pending);
+                prefetch(&id);
+                pending = lock.lock();
+            }
+        });
+        pair
     });
+    *pair.0.lock() = Some((video_id.to_string(), Instant::now() + Duration::from_millis(400)));
+    pair.1.notify_one();
 }
 
 fn resolve(video_id: &str) -> Result<StreamInfo> {
@@ -819,6 +841,17 @@ fn parse_format(f: &Value) -> Option<StreamFormat> {
         None => (mime_full.to_string(), String::new()),
     };
     let is_audio = mime.starts_with("audio");
+    let quality_label = if is_audio {
+        let xtags = f.get("xtags").and_then(Value::as_str).unwrap_or("");
+        f.pointer("/audioTrack/id")
+            .and_then(Value::as_str)
+            .and_then(|id| id.split('.').next())
+            .and_then(clean_lang)
+            .or_else(|| extract_xtag_lang(xtags))
+            .unwrap_or_default()
+    } else {
+        f.get("qualityLabel").and_then(Value::as_str).unwrap_or("").to_string()
+    };
     Some(StreamFormat {
         itag: f.get("itag").and_then(Value::as_u64).unwrap_or(0) as u32,
         url,
@@ -827,7 +860,7 @@ fn parse_format(f: &Value) -> Option<StreamFormat> {
         width: f.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
         height: f.get("height").and_then(Value::as_u64).unwrap_or(0) as u32,
         fps: f.get("fps").and_then(Value::as_u64).unwrap_or(0) as u32,
-        quality_label: f.get("qualityLabel").and_then(Value::as_str).unwrap_or("").to_string(),
+        quality_label,
         audio_language: f
             .pointer("/audioTrack/displayName")
             .and_then(Value::as_str)
@@ -1251,6 +1284,48 @@ fn with_sign_in_fallback(video_id: &str, res: Result<StreamInfo>) -> Result<Stre
     }
 }
 
+const YTDLP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+fn run_command_timeout(cmd: &mut Command, timeout: std::time::Duration) -> Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = err_pipe.as_mut() {
+            let _ = p.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
+            return Err(anyhow!("yt-dlp timed out after {}s", timeout.as_secs()));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok(std::process::Output { status, stdout, stderr })
+}
+
 fn ytdlp_streams_with(video_id: &str, cookies: Option<&std::path::Path>) -> Result<StreamInfo> {
     let bin = ytdlp_path().ok_or_else(|| anyhow!("yt-dlp not found (install it or set its path in Settings)"))?;
     let mut cmd = Command::new(bin);
@@ -1270,14 +1345,14 @@ fn ytdlp_streams_with(video_id: &str, cookies: Option<&std::path::Path>) -> Resu
     cmd.env("PYTHONIOENCODING", "utf-8");
     cmd.arg(format!("https://www.youtube.com/watch?v={video_id}"));
     hide_window(&mut cmd);
-    let out = cmd.output()?;
+    let out = run_command_timeout(&mut cmd, YTDLP_TIMEOUT)?;
     let result = ytdlp_inventory(video_id, &out);
     if result.is_err() && crate::downloads::retry_with_ios(&String::from_utf8_lossy(&out.stderr)) {
         let mut retry = Command::new(cmd.get_program());
         retry.args(cmd.get_args()).arg("--extractor-args").arg(crate::downloads::YTDLP_IOS);
         retry.env("PYTHONIOENCODING", "utf-8");
         hide_window(&mut retry);
-        if let Ok(o) = retry.output() {
+        if let Ok(o) = run_command_timeout(&mut retry, YTDLP_TIMEOUT) {
             if let Ok(info) = ytdlp_inventory(video_id, &o) {
                 return Ok(info);
             }
@@ -1322,20 +1397,28 @@ fn ytdlp_inventory(video_id: &str, out: &std::process::Output) -> Result<StreamI
             continue;
         }
         let height = f.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let is_audio = vcodec == "none";
+        let audio_language = s(f, "/language");
         let sf = StreamFormat {
             itag: s(f, "/format_id").and_then(|x| x.split('-').next().and_then(|n| n.parse().ok())).unwrap_or(0),
             url,
-            mime: format!("{}/{}", if vcodec == "none" { "audio" } else { "video" }, s(f, "/ext").unwrap_or_default()),
-            codecs: if vcodec == "none" { acodec.clone() } else { vcodec.clone() },
+            mime: format!("{}/{}", if is_audio { "audio" } else { "video" }, s(f, "/ext").unwrap_or_default()),
+            codecs: if is_audio { acodec.clone() } else { vcodec.clone() },
             bitrate: (f.get("tbr").and_then(Value::as_f64).unwrap_or(0.0) * 1000.0) as u64,
             width: f.get("width").and_then(Value::as_u64).unwrap_or(0) as u32,
             height,
             fps: f.get("fps").and_then(Value::as_f64).unwrap_or(0.0) as u32,
-            quality_label: if height > 0 { format!("{height}p") } else { String::new() },
-            audio_language: s(f, "/language"),
+            quality_label: if is_audio {
+                audio_language.as_deref().and_then(clean_lang).unwrap_or_default()
+            } else if height > 0 {
+                format!("{height}p")
+            } else {
+                String::new()
+            },
+            audio_language,
             audio_default: f.get("language_preference").and_then(Value::as_i64).unwrap_or(0) >= 0,
             content_length: f.get("filesize").and_then(Value::as_u64),
-            is_audio: vcodec == "none",
+            is_audio,
             is_muxed: vcodec != "none" && acodec != "none",
         };
         if sf.is_muxed {
@@ -1480,11 +1563,36 @@ pub fn pick_formats<'a>(
             if !l.is_empty() {
                 cands = l;
             }
-        } else if !st.original_audio
-            && cands.iter().any(|a| a.audio_language.as_deref().map(|l| l.starts_with(&st.language)).unwrap_or(false))
-        {
-            // dubbed track in the interface language when the original isn't forced
-            cands.retain(|a| a.audio_language.as_deref().map(|l| l.starts_with(&st.language)).unwrap_or(false));
+        } else if !st.original_audio {
+            // dubbed track in the interface language when the original isn't forced;
+            // compare both the ISO language code (quality_label) and display name case-insensitively
+            let lang = st.language.trim().to_ascii_lowercase();
+            let base = lang.split(['-', '_']).next().unwrap_or("");
+            let matches_lang = |a: &&StreamFormat| {
+                if lang.is_empty() {
+                    return false;
+                }
+                let code = a.quality_label.to_ascii_lowercase();
+                if !code.is_empty()
+                    && (code == lang
+                        || code.starts_with(&format!("{lang}-"))
+                        || (!base.is_empty() && (code == base || code.starts_with(&format!("{base}-")))))
+                {
+                    return true;
+                }
+                a.audio_language.as_deref().is_some_and(|l| {
+                    let low = l.to_ascii_lowercase();
+                    low == lang || low.starts_with(&format!("{lang}-")) || (!base.is_empty() && low == base)
+                })
+            };
+            if cands.iter().any(matches_lang) {
+                cands.retain(matches_lang);
+            } else {
+                let d: Vec<&StreamFormat> = cands.iter().copied().filter(|a| a.audio_default).collect();
+                if !d.is_empty() {
+                    cands = d;
+                }
+            }
         } else {
             let d: Vec<&StreamFormat> = cands.iter().copied().filter(|a| a.audio_default).collect();
             if !d.is_empty() {

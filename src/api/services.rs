@@ -118,7 +118,13 @@ pub fn dearrow_branding(video_id: &str) -> Option<Branding> {
     if let Some(b) = branding_cached(video_id) {
         return b;
     }
-    let url = format!("https://sponsor.ajay.app/api/branding/{}", sha_prefix(video_id));
+    let server = crate::store::settings_snapshot().sponsorblock_server.clone();
+    let base = if server.trim().is_empty() {
+        "https://sponsor.ajay.app"
+    } else {
+        server.trim().trim_end_matches('/')
+    };
+    let url = format!("{base}/api/branding/{}", sha_prefix(video_id));
     let res = http::get_json(&url).ok().and_then(|v| {
         let e = v.get(video_id)?;
         let title = e
@@ -278,17 +284,10 @@ pub fn sponsor_vote(server: &str, uuid: &str, user_id: &str, up: bool) -> Result
 
 /// A new random SponsorBlock private user ID (36 alphanumerics, like the browser extension).
 pub fn new_sb_user_id() -> String {
-    use std::hash::{BuildHasher, Hasher};
+    use rand::Rng;
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let mut out = String::with_capacity(36);
-    let mut seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-    while out.len() < 36 {
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u64(seed);
-        seed = h.finish();
-        out.push(CHARS[(seed % CHARS.len() as u64) as usize] as char);
-    }
-    out
+    let mut rng = rand::rng();
+    (0..36).map(|_| CHARS[rng.random_range(0..CHARS.len())] as char).collect()
 }
 
 /// A SponsorBlock contributor's public stats (`/api/userInfo`).

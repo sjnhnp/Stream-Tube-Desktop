@@ -2,10 +2,12 @@ use crate::player::controller::{Player, PlayerHandle, player};
 use futures::{StreamExt, channel::mpsc};
 use gpui_kit::{App, Entity, Subscription, Window};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Foundation::TypedEventHandler;
+use std::time::{Duration, Instant};
+use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Media::{
     MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
     SystemMediaTransportControlsButton as Button, SystemMediaTransportControlsButtonPressedEventArgs,
+    SystemMediaTransportControlsTimelineProperties,
 };
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
@@ -15,13 +17,20 @@ use windows::core::{HSTRING, factory};
 struct Published {
     video: Option<(String, String)>,
     playback: Option<(MediaPlaybackStatus, bool, bool)>,
+    timeline: Option<(i64, i64, Instant)>,
+}
+
+fn secs_to_timespan(secs: f64) -> TimeSpan {
+    let clamped = if secs.is_finite() && secs > 0.0 { secs.min(1_000_000.0) } else { 0.0 };
+    TimeSpan { Duration: (clamped * 10_000_000.0) as i64 }
 }
 
 impl Published {
     fn update(&mut self, transport: &SystemMediaTransportControls, player: &Player) -> windows::core::Result<()> {
         let video = player.video.as_ref().map(|v| (v.title.as_str(), v.channel_name.as_str()));
         let previous = self.video.as_ref().map(|(title, artist)| (title.as_str(), artist.as_str()));
-        if video != previous {
+        let video_changed = video != previous;
+        if video_changed {
             let display = transport.DisplayUpdater()?;
             if let Some((title, channel)) = video {
                 display.SetType(MediaPlaybackType::Video)?;
@@ -31,8 +40,10 @@ impl Published {
                 display.Update()?;
             } else {
                 display.ClearAll()?;
+                display.Update()?;
             }
             self.video = video.map(|(title, channel)| (title.to_owned(), channel.to_owned()));
+            self.timeline = None;
         }
         let status = if video.is_none() || player.error.is_some() {
             MediaPlaybackStatus::Closed
@@ -45,14 +56,44 @@ impl Published {
         };
         let next = player.queue_pos.is_some_and(|i| i + 1 < player.queue.len());
         let previous = player.queue_pos.is_some_and(|i| i > 0);
-        if self.playback != Some((status, next, previous)) {
-            transport.SetIsEnabled(status != MediaPlaybackStatus::Closed)?;
-            transport.SetIsPlayEnabled(status != MediaPlaybackStatus::Closed)?;
-            transport.SetIsPauseEnabled(status != MediaPlaybackStatus::Closed)?;
+        let playback_changed = self.playback != Some((status, next, previous));
+        if playback_changed {
+            let active = status != MediaPlaybackStatus::Closed;
+            transport.SetIsEnabled(active)?;
+            transport.SetIsPlayEnabled(active)?;
+            transport.SetIsPauseEnabled(active)?;
+            transport.SetIsStopEnabled(active)?;
             transport.SetIsNextEnabled(next)?;
             transport.SetIsPreviousEnabled(previous)?;
             transport.SetPlaybackStatus(status)?;
             self.playback = Some((status, next, previous));
+        }
+        if status != MediaPlaybackStatus::Closed && player.duration.is_finite() && player.duration > 0.0 {
+            let dur_sec = player.duration.round() as i64;
+            let pos_sec = player.time.clamp(0.0, player.duration).round() as i64;
+            let should_push = video_changed
+                || playback_changed
+                || match self.timeline {
+                    None => true,
+                    Some((last_pos, last_dur, at)) => {
+                        last_dur != dur_sec
+                            || (pos_sec - last_pos).abs() >= 3 && at.elapsed() < Duration::from_secs(2)
+                            || at.elapsed() >= Duration::from_secs(5)
+                    }
+                };
+            if should_push {
+                let timeline = SystemMediaTransportControlsTimelineProperties::new()?;
+                let zero = TimeSpan { Duration: 0 };
+                let end = secs_to_timespan(player.duration);
+                let pos = secs_to_timespan(player.time.clamp(0.0, player.duration));
+                timeline.SetStartTime(zero)?;
+                timeline.SetMinSeekTime(zero)?;
+                timeline.SetEndTime(end)?;
+                timeline.SetMaxSeekTime(end)?;
+                timeline.SetPosition(pos)?;
+                transport.UpdateTimelineProperties(&timeline)?;
+                self.timeline = Some((pos_sec, dur_sec, Instant::now()));
+            }
         }
         Ok(())
     }
@@ -104,6 +145,7 @@ pub(crate) fn init(window: &Window, cx: &mut App) {
                     Button::Play if p.eof => p.toggle_pause(cx),
                     Button::Play => p.set_paused(false, cx),
                     Button::Pause => p.set_paused(true, cx),
+                    Button::Stop => p.stop(cx),
                     Button::Next => {
                         if let Some(index) = p.queue_pos.filter(|i| i + 1 < p.queue.len()) {
                             p.play_queue_index(index + 1, cx);

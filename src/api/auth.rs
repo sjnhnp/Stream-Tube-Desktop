@@ -71,9 +71,18 @@ fn sign_in_url(user_code: &str) -> Url {
 fn state() -> &'static Mutex<Option<Stored>> {
     static S: std::sync::OnceLock<Mutex<Option<Stored>>> = std::sync::OnceLock::new();
     S.get_or_init(|| {
-        let mut stored: Option<Stored> = crate::store::kv_get("auth").and_then(|s| serde_json::from_str(&s).ok());
+        let raw = crate::store::kv_get("auth");
+        let needs_protect = cfg!(windows) && raw.as_deref().is_some_and(|s| !s.is_empty() && !s.starts_with("dpapi:"));
+        let mut stored: Option<Stored> = raw
+            .as_deref()
+            .and_then(crate::store::unprotect_secret)
+            .and_then(|s| serde_json::from_str(&s).ok());
+        let mut dirty = needs_protect && stored.is_some();
         if let Some(s) = stored.as_mut().filter(|s| s.history_key.is_none()) {
             s.history_key = Some(rand::random());
+            dirty = true;
+        }
+        if dirty {
             persist(&stored);
         }
         Mutex::new(stored)
@@ -82,7 +91,10 @@ fn state() -> &'static Mutex<Option<Stored>> {
 
 fn persist(s: &Option<Stored>) {
     match s {
-        Some(v) => crate::store::kv_set("auth", &serde_json::to_string(v).unwrap_or_default()),
+        Some(v) => {
+            let plain = serde_json::to_string(v).unwrap_or_default();
+            crate::store::kv_set("auth", &crate::store::protect_secret(&plain));
+        }
         None => crate::store::kv_set("auth", ""),
     }
 }
@@ -245,6 +257,17 @@ fn access_token_for(cur: Stored) -> Option<String> {
     if cur.expires_at > crate::api::json::now() && !cur.access_token.is_empty() {
         return Some(cur.access_token);
     }
+    // Serialize concurrent token refreshes so an expired token triggers only one OAuth round-trip.
+    static REFRESH_LOCK: Mutex<()> = Mutex::new(());
+    let _refresh_guard = REFRESH_LOCK.lock();
+    let cur = {
+        let s = state().lock();
+        let latest = s.as_ref().filter(|st| Arc::ptr_eq(&st.session, &cur.session))?;
+        if latest.expires_at > crate::api::json::now() && !latest.access_token.is_empty() {
+            return Some(latest.access_token.clone());
+        }
+        latest.clone()
+    };
     let (status, v) = oauth_post(
         "https://www.youtube.com/o/oauth2/token",
         json!({
@@ -402,19 +425,45 @@ fn fill_avatars(page: &mut Page) {
         (by_id, by_name)
     };
     if !by_id.is_empty() || !by_name.is_empty() {
+        // Bound concurrency so a first TV feed load does not spawn dozens of OS threads
+        // or trigger YouTube rate limits.
+        enum Lookup<'a> {
+            Id(&'a str),
+            Name(&'a str),
+        }
+        let tasks: Vec<Lookup<'_>> = by_id
+            .iter()
+            .map(|id| Lookup::Id(id.as_str()))
+            .chain(by_name.iter().map(|n| Lookup::Name(n.as_str())))
+            .collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = tasks.len().min(6);
         let found: Vec<(String, String)> = std::thread::scope(|s| {
-            let mut handles = Vec::new();
-            for id in &by_id {
-                handles.push(s.spawn(move || {
-                    crate::api::innertube::channel_avatar(id).ok().flatten().map(|a| vec![(format!("id:{id}"), a)]).unwrap_or_default()
-                }));
-            }
-            for name in &by_name {
-                handles.push(s.spawn(move || match crate::api::innertube::channel_by_name(name) {
-                    Ok(Some((id, Some(a)))) => vec![(name_key(name), format!("{id}|{a}")), (format!("id:{id}"), a)],
-                    // remember misses too, so the same name isn't searched on every load
-                    Ok(_) => vec![(name_key(name), String::new())],
-                    Err(_) => vec![],
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(s.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(task) = tasks.get(i) else { break };
+                        match *task {
+                            Lookup::Id(id) => {
+                                if let Some(a) = crate::api::innertube::channel_avatar(id).ok().flatten() {
+                                    local.push((format!("id:{id}"), a));
+                                }
+                            }
+                            Lookup::Name(name) => match crate::api::innertube::channel_by_name(name) {
+                                Ok(Some((id, Some(a)))) => {
+                                    local.push((name_key(name), format!("{id}|{a}")));
+                                    local.push((format!("id:{id}"), a));
+                                }
+                                // remember misses too, so the same name isn't searched on every load
+                                Ok(_) => local.push((name_key(name), String::new())),
+                                Err(_) => {}
+                            },
+                        }
+                    }
+                    local
                 }));
             }
             handles.into_iter().filter_map(|h| h.join().ok()).flatten().collect()

@@ -1,6 +1,6 @@
 # 上游同步与自定义保留指引（AI 协作手册）
 
-> 本文档供 AI 编程助手（Antigravity / Claude Code / Codex / Cursor 等）在同步合并上游仓库时直接遵循，目标是：**完整吸收上游新功能与 YouTube 接口修复，同时 100% 保留本 Fork 的 2GB 32 位竖屏车机优化、Bug 修复与免 Artifact 直发 Release 流程。**
+> 本文档供 AI 编程助手（Antigravity / Claude Code / Codex / Cursor 等）在同步合并上游仓库时直接遵循，目标是：**完整吸收上游新功能与 YouTube 接口修复，同时 100% 保留本 Fork 的 2GB 32 位竖屏车机优化、Windows 桌面端稳定性/安全/性能加固与免 Artifact 直发 Release 流程。**
 
 ---
 
@@ -9,8 +9,11 @@
 - **本 Fork 仓库（`origin`）**：`https://github.com/sjnhnp/Stream-Tube-Desktop.git`
 - **上游仓库（`upstream`）**：`https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop.git`
 - **定制覆盖范围**：
-  - **桌面端**（`src/`、`Cargo.toml`、`vendor/`、`packaging/` 等）：本 Fork **无任何定制**。合并时凡桌面端冲突，**一律直接采用上游版本（`--theirs`）**。
-  - **Android 端与 CI**（`Android/StreamTube-Android/`、`.github/workflows/android*.yml`）：本 Fork 的全部定制均集中在此，必须严格按本文档第 3 节规则合并。
+  - **桌面端**（`src/`、`build.rs`、`vendor/`、`installer/`）：本 Fork 保留了一组 **Windows 桌面端 Bug 修复、安全加固、性能优化、应用内更新指向本 Fork 及后台播放三档暂停设置**（详见第 3.1 与 3.4 节）。合并上游时：
+    - `Cargo.toml` / `Cargo.lock` / `README.md` 等非定制文件冲突直接 `--theirs`；
+    - `src/updater.rs`、`build.rs`、`installer/streamtube.iss` 及第 3.4 节涉及的桌面端文件冲突需**逐项核对**：保留更新源指向本 Fork、动态 `APP_VERSION` 注入，以及上游尚未修复的安全/性能/Bug 修复。
+  - **统一 CI / Release**（`.github/workflows/build-release.yml`）：本 Fork 已将 Windows 与 Android 合并为单一手动工作流（零 Artifact、双端独立版本号自动递增、直发 Release），并移除了上游的 `android.yml`、`android-release.yml`、`windows.yml`、`linux.yml`、`release.yml`；合并上游时保持这 5 个旧文件删除状态，仅将上游升级的依赖版本（`MPV_URL`/`MPV_SHA256`/`VULKAN_LOADER_TAG`、Android SDK/JDK、离线单测类）增量同步进 `build-release.yml`。
+  - **Android 端**（`Android/StreamTube-Android/`）：本 Fork 的车机专项优化集中在此，必须严格按本文档第 3.1–3.3 节规则合并。
 - **核心目标设备画像**：
   - **哪吒 V 2021 标准续航娱乐版**：**2GB RAM / 32 位 ARM（`armeabi-v7a`）/ 固定竖屏中控 / Android 9（API 28）**。
   - 所有改动需同时保持对普通 4GB+ Android 手机/平板无副作用（通过 `DeviceProfile` 动态分流）。
@@ -27,7 +30,7 @@ git status -sb
 git remote get-url upstream || git remote add upstream https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop.git
 git fetch upstream --tags
 git log HEAD..upstream/main --oneline
-git diff --stat HEAD..upstream/main -- Android/ .github/workflows/android*.yml
+git diff --stat HEAD..upstream/main -- Android/ .github/workflows/ src/ build.rs vendor/ installer/
 ```
 
 ### Step 2：检查上游是否有“破坏车机兼容性”的变更（高危拦截）
@@ -40,10 +43,12 @@ git diff --stat HEAD..upstream/main -- Android/ .github/workflows/android*.yml
 ```bash
 git merge --no-commit --no-ff upstream/main
 ```
-- 若 `src/`、桌面端 workflow、`README.md`、`Android/RELEASE_NOTES.md` 等非定制文件发生冲突：直接 `git checkout --theirs <file>` 采用上游版本。
-- 若 Android 或 `.github/workflows/android*.yml` 发生冲突：严格按照 **第 3 节的三档冲突决策矩阵** 逐项处理。
+- 若 `Cargo.toml`、`Cargo.lock`、`README.md`、`Android/RELEASE_NOTES.md` 等非定制文件发生冲突：直接 `git checkout --theirs <file>` 采用上游版本。
+- 若 `.github/workflows/` 发生修改/删除冲突：保持上游旧的 5 个分散 workflow 文件删除（`git rm`），仅将上游升级的 `MPV_URL`/`MPV_SHA256`/`VULKAN_LOADER_TAG`、Android SDK/JDK 或新离线单测同步进 `.github/workflows/build-release.yml`。
+- 若第 3.1 / 3.4 节列出的桌面端文件（`src/`、`build.rs`、`vendor/`、`installer/`）发生冲突：逐项核对，保留 Fork 更新源配置及上游尚未修复的 Bug 修复、安全加固与性能/体验优化。
+- 若 Android 代码发生冲突：严格按照 **第 3.1–3.3 节的三档冲突决策矩阵** 逐项处理。
 
-### Step 4：按第 4 节执行“合并后 10 条红线自检”
+### Step 4：按第 4 节执行“合并后 11 条红线自检”
 逐条确认所有红线未被上游代码意外覆盖或破坏。
 
 ### Step 5：本地编译与单元测试验证
@@ -72,9 +77,9 @@ Set-Location Android\StreamTube-Android
 
 | 文件 | 必须保留的定制内容 | 合并上游时的策略 |
 | :--- | :--- | :--- |
-| `.github/workflows/android.yml` | 1. 仅 `workflow_dispatch` + `workflow_call`（无 `push`/`pull_request` 自动触发）<br>2. **零 Artifact 占用**（禁止引入 `actions/upload-artifact`）<br>3. `version` 参数支持带/不带 `v`，留空自动读取最近非草稿 Release 末位 `+1`<br>4. 动态注入 `APP_VERSION_NAME` 与 `APP_VERSION_CODE = 100 + run_number`<br>5. 无 Keystore Secrets 时用 `keytool` 临时签名兜底<br>6. `fetch-depth: 0` + 自动生成自上次 Release 以来的中文更新日志（含 Compare 链接），不读上游静态 `RELEASE_NOTES.md`<br>7. 移除 `ScreensTest`，保留离线单测 + `timeout-minutes` + `GRADLE_OPTS=-Xmx3g` | **以本 Fork 为准**。仅当上游修改了 `java-version`、Android SDK/build-tools 版本、或新增了**纯离线**单元测试类时，增量同步这些参数。 |
-| `.github/workflows/android-release.yml` | 移除 `download-artifact` / 独立 `publish` Job，改为直接调用 `android.yml`；`versionName` 提取使用 `sed -E 's/.*"([^"]+)"[^"]*$/\1/'` | **以本 Fork 为准**。 |
-| `Android/.../data/update/AppUpdater.kt` & `AppUpdaterTest.kt` | 1. `REPO = "sjnhnp/Stream-Tube-Desktop"`，`ALLOWED_REPOS = listOf(REPO)`<br>2. `extractApkVersion` 正则支持两段式与三段式：`\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?`<br>3. tag 兜底剥离 `android-` 前缀 | **双向融合**：吸收上游更新器逻辑改进，但**绝不能**把 `REPO`/`ALLOWED_REPOS` 改回上游仓库，也不能丢掉两段式版本正则。 |
+| `.github/workflows/build-release.yml`（统一替代上游 5 个 workflow） | 1. 仅 `workflow_dispatch`（无 `push`/`pull_request` 自动触发），`target` 支持 `windows` / `android` / `both`（两端并行）<br>2. **零 Artifact 占用**（禁止引入 `actions/upload-artifact`），支持 `publish_release` 开关（取消勾选仅做编译/单测）<br>3. 双端独立版本号输入（`windows_version` / `android_version`），留空分别按上次 Windows / Android 非草稿 Release 末位自动 `+1`，分别使用 `win-v*` 与 `android-v*` Tag 永不冲突<br>4. Windows 注入编译期环境变量 `APP_VERSION`（无需改 `Cargo.toml`/`Cargo.lock`），打包安装版 `.exe` + 便携版 `.zip` + `SHA256SUMS.txt` 直发 Release；Android 注入 `APP_VERSION_NAME`/`APP_VERSION_CODE = 100 + run_number`、无 Keystore Secrets 时 `keytool` 临时签名兜底、移除 `ScreensTest`<br>5. `fetch-depth: 0` + 自动生成自上次同平台 Release 以来的中文更新日志（含 Compare 链接） | **以本 Fork 为准**。合并上游时保持上游旧的 `android.yml`/`android-release.yml`/`windows.yml`/`linux.yml`/`release.yml` 删除，仅增量同步上游升级的 `MPV_URL`/`MPV_SHA256`/`VULKAN_LOADER_TAG`、`java-version`、Android SDK/build-tools 或纯离线单测类。 |
+| `src/updater.rs`、`build.rs`、`src/ui/app.rs`、`src/ui/app_icon.rs`、`src/ui/pages/settings.rs`、`installer/streamtube.iss` | 1. `updater.rs`：`REPO = "sjnhnp/Stream-Tube-Desktop"`、`RELEASE_REPOS = [REPO]`、`RELEASES_PAGE` 指向本 Fork；`current_version()` 支持编译期 `option_env!("APP_VERSION")`（配套 `build.rs` 的 `rerun-if-env-changed=APP_VERSION`）<br>2. `updater.rs` 仅选择含当前平台资产的非草稿 Release（绝不误报 Android-only Release），`parse_version` 兼容 `win-v*`/`windows-v*` 前缀，`check()` 拉取 `per_page=30`，节流下载进度刷新<br>3. `settings.rs`/`app_icon.rs` 改用 `crate::updater::current_version()`；`app.rs` 更新弹窗剥离 `"for Windows"` 前缀；`streamtube.iss` 更新 URL 指向本 Fork | **双向融合**：吸收上游更新器逻辑与安装脚本改进，但**绝不能**把 `REPO`/`RELEASE_REPOS`/`RELEASES_PAGE` 改回上游，也不能丢掉 `APP_VERSION` 注入和平台资产过滤。 |
+| `Android/.../data/update/AppUpdater.kt` & `AppUpdaterTest.kt` | 1. `REPO = "sjnhnp/Stream-Tube-Desktop"`，`ALLOWED_REPOS = listOf(REPO)`，拉取 `per_page=30`<br>2. `extractApkVersion` 正则支持两段式与三段式：`\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?`<br>3. tag 兜底剥离 `android-` 前缀 | **双向融合**：吸收上游更新器逻辑改进，但**绝不能**把 `REPO`/`ALLOWED_REPOS` 改回上游仓库，也不能丢掉两段式版本正则。 |
 | `Android/.../app/build.gradle.kts` | 1. `versionCode` / `versionName` 支持 `APP_VERSION_CODE` / `APP_VERSION_NAME` 环境变量覆盖<br>2. `minSdk <= 28`、`splits { abi { isEnable = false } }`（32 位通用包）<br>3. `testOptions.unitTests` 保持 `maxHeapSize = "2g"`、开启 `testLogging`、**不全局设置** `robolectric.graphicsMode=NATIVE` | **双向融合**：上游新增依赖/升级 `compileSdk` 或默认 `versionName` 时完整吸收，同时保留上述 3 项配置。 |
 
 ---
@@ -107,20 +112,35 @@ Set-Location Android\StreamTube-Android
 
 ---
 
-## 4. 合并后 10 条红线自检清单
+### Tier 4：Windows 桌面端稳定性、安全与性能优化（合并时检查上游是否已修复；未修则融合保留）
+
+| 文件 | 本 Fork 已修复 / 优化的内容 | 决策规则 |
+| :--- | :--- | :--- |
+| `vendor/gpui-pre/src/assets.rs`、`vendor/gpui-pre/PATCHES.md`、`vendor/gpui-pre-windows/src/directx_atlas.rs` | 1. `RenderImage::into_raw_bytes()` 回收已释放的视频帧缓冲区<br>2. DirectX 图集 `CreateShaderResourceView` 失败时避免 `free_list` 槽位泄漏 | 若上游升级了 `vendor/gpui-pre*`，核对上述两点后保留或按新版本适配。 |
+| `src/player/mpv.rs`、`src/player/controller.rs`、`src/player/preview.rs` | 1. 3 槽视频帧缓冲池（`recycle_frame`）消除 60 Hz 大块 `VirtualAlloc`/`VirtualFree` 抖动，4 字节像素写入循环优化<br>2. `Mpv::new` 部分初始化失败清理句柄与线程防泄漏/UAF；`release_tab_engine` 后台线程异步 Drop `Mpv` 防卡顿 UI<br>3. `mpv_quoted_option("demuxer-lavf-o", ...)` 解决直播请求头含逗号解析错乱；`CARGO_MANIFEST_DIR` DLL 查找仅限 `debug_assertions`<br>4. Windows 后台暂停视频解码支持 `bg_video_suspend_secs` 三档（`60` = 1 分钟后、`-1` = 从不、`0` = 立即）<br>5. 截图防覆盖与错误提示；`sweep_playback_cache()` 启动清理残留播放缓存；`preview.rs` 移除 UI 线程同步 mpv IPC 并走本地 HLS 代理 | 检查上游是否已修；`bg_video_suspend_secs` 与帧缓冲池如上游未实现则融合保留。 |
+| `src/player/proxy.rs`、`src/api/http.rs`、`src/api/jsc.rs`、`src/api/streams.rs`、`src/api/services.rs` | 1. 代理配置校验 `validate_proxy` + 非法代理改为失败关闭（loopback sink）防直连泄漏；`proxy.rs` 配置代理时不再 `302` 绕过代理、修复 `total - 1` 下溢、限制 64 并发与 10s/64KiB 请求头读上限、单一复用 GC 线程<br>2. `jsc.rs` 内嵌 `include_str!` EJS 脚本兜底 + GitHub Release SHA-256 校验、`todo_n/sig` 排序后再 `dedup`、有界缓存（4096）+ 并发串行 + QuickJS 执行超时中断<br>3. `streams.rs` 悬停预取改单一防抖线程、`yt-dlp` 调用加 45s 超时、补全音频语言码与不区分大小写匹配；`services.rs` 使用 `rand::rng()` 生成 SB ID 且 DeArrow 尊重 `sponsorblock_server` | 检查上游是否已修对应安全/稳定性问题；未修则保留。 |
+| `src/store.rs`、`src/api/web.rs`、`src/api/auth.rs` | 1. Windows DPAPI 加密本地存储的 `web_session` Cookie 与 `auth` OAuth Token（兼容明文自动迁移）<br>2. `settings.json` 写入增加 Windows 文件锁重试；SQLite 启用 `busy_timeout=5000` 并消除读查询 `.unwrap()` panic<br>3. 新增 `bg_video_suspend_secs` 字段；`auth.rs` 串行化 OAuth 刷新并限制头像并发 ≤ 6；`web.rs` 启动清理旧版/孤儿 `signin-browser*` 目录并处理 Edge Startup Boost 锁文件冲突 | 检查上游是否已修；DPAPI 加密与 `bg_video_suspend_secs` 建议长期保留。 |
+| `src/downloads.rs`、`src/main.rs`、`src/links.rs`、`src/lan_cast.rs` | 1. `downloads.rs` 原子并发上限（≤ 3）、取消时 `taskkill /T /F` 杀进程树并支持等待期立即取消、转义 Windows 保留设备名与尾部点号、修复 `fetch_ffmpeg` 使用 `System32\tar.exe` 与原子暂存/清理、清理失败残文件<br>2. `main.rs` 追加而非覆盖 `no_proxy`、退出时刷盘全部标签页进度、启动清理 `signin-browser*` 与 `playback-cache`、正常退出清理 `instance` 文件<br>3. `links.rs` 协议头 ASCII 不区分大小写且修复移动便携版后的失效注册表路径；`lan_cast.rs` 并发有界（≤ 8）工作线程防阻塞 | 检查上游是否已修；未修则保留。 |
+| `src/tray.rs`、`src/ui/app_icon.rs`、`src/media_controls.rs`、`src/updater.rs`、`installer/streamtube.iss` | 1. `tray.rs` 最小化窗口用 `SW_RESTORE`、`TASKBAR_CREATED` 排除 `WM_NULL`、托盘图标跟随主题色；`app_icon.rs` 加 `LR_SHARED` 防 `HICON` 泄漏、移除 `-ExecutionPolicy Bypass` 且仅变更时调用 `SHChangeNotify`<br>2. `media_controls.rs` 补 `ClearAll` 后 `Update()`、支持 `Stop` 键、节流更新 SMTC 时间轴进度<br>3. `updater.rs` 优先选择含当前平台资产的最新非草稿 Release（防 Android-only Release 误判）并节流下载进度刷新<br>4. `installer/streamtube.iss` 移除高危全目录递归卸载 `[UninstallDelete]`，改为精确清理与 `dirifempty` | 若上游修改了 `updater.rs` 或安装脚本，注意保留平台资产过滤与安全卸载规则。 |
+| `src/ui/mod.rs`、`src/ui/image_cache.rs`、`src/ui/pages/settings.rs`、`src/i18n/locales/zh-CN.json` | 1. `ui::blocking` 改有界（≤ 64）复用线程池 + `catch_unwind` 防后台 panic 拖垮 UI 线程<br>2. `image_cache.rs` 增加滚动期内存硬上限（72 MB → 48 MB）与失败图片 30s 冷却重试<br>3. `settings.rs` 保存代理前校验格式并在 Windows 端提供“后台暂停视频解码”三档切换；`zh-CN.json` 补齐中文翻译 | 若上游改动设置页或语言包，保留上游新增项并同步维护代理校验与三档后台暂停 UI。 |
+
+---
+
+## 4. 合并后 11 条红线自检清单
 
 每次同步完上游、提交之前，AI **必须逐条验证**：
 
 1. [ ] `app/build.gradle.kts` 中 `minSdk <= 28` 且未限制 64-bit-only ABI。
 2. [ ] `gradle/wrapper/gradle-wrapper.properties` 与当前 AGP 版本兼容（AGP 8.13.x 对应 Gradle 8.14.x，未误升 Gradle 9.6+）。
-3. [ ] `AppUpdater.kt` 的 `REPO` 仍是 `sjnhnp/Stream-Tube-Desktop` 且支持两段式版本号。
-4. [ ] `.github/workflows/android.yml` 不含 `upload-artifact`，不含 `ScreensTest`，保留版本自动递进与自动中文更新日志。
+3. [ ] `AppUpdater.kt` 与 `src/updater.rs` 的 `REPO` 均指向 `sjnhnp/Stream-Tube-Desktop`，且分别支持 `android-v*`/`win-v*` 与两段式版本号、互不串扰。
+4. [ ] `.github/workflows/` 仅保留统一工作流 `build-release.yml`，不含 `upload-artifact`，不含 `ScreensTest`，保留双端独立版本自动递进与自动中文更新日志。
 5. [ ] `file_paths.xml` 包含 `<external-path name="public_downloads" path="Download/Stream Tube/" />`。
 6. [ ] `StreamTubeApp.kt` 使用 `crossfade(false)`（不是 `crossfade(0)`）且保留 `onTrimMemory`。
 7. [ ] `Seekbar.kt` 的 `sheetCache` 依然有容量上限，未恢复成无界全局 Map。
 8. [ ] `MainActivity.kt` 的 `setFullscreen` 尊重 `fullscreenRotate` 且 `onDestroy()` 移除 `playerListener`。
 9. [ ] `Settings.kt` 新增的上游配置字段均已正确接入 `toSettings(lowRam, fixedOrientation)`，且未破坏低内存/固定屏默认策略。
 10. [ ] 本地 `compileReleaseKotlin`、`compileDebugKotlin` 及离线单元测试全部 `BUILD SUCCESSFUL`。
+11. [ ] 桌面端关键红线完好：`installer/streamtube.iss` 无全目录递归 `[UninstallDelete]`、`src/api/http.rs` 与 `src/player/proxy.rs` 代理失败关闭不直连泄漏、`src/store.rs` 保留 DPAPI 与 `bg_video_suspend_secs`、`Cargo.toml`/`Cargo.lock` 与 CI `--locked` 一致。
 
 ---
 

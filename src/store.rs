@@ -130,6 +130,9 @@ pub struct Settings {
     /// "confirm you're not a bot" wall while IPv4 from the same line doesn't.
     pub ipv4_only: bool,
     pub background_play: bool,
+    /// Seconds to wait before stopping video decoding while minimized/hidden in tray:
+    /// `60` = after 1 minute (default), `-1` = never stop, `0` = immediately.
+    pub bg_video_suspend_secs: i32,
     pub independent_tab_playback: bool,
     // Tweaks (from YouTube patch sets like Morphe/ReVanced)
     pub ambient_mode: bool,
@@ -281,6 +284,7 @@ impl Default for Settings {
             enhanced_bitrate: false,
             ipv4_only: true,
             background_play: true,
+            bg_video_suspend_secs: 60,
             independent_tab_playback: false,
             ambient_mode: true,
             shorts_in_player: false,
@@ -365,8 +369,21 @@ fn write_settings_file(s: &Settings) -> Result<()> {
     let path = settings_file();
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, serde_json::to_vec_pretty(s)?)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    // On Windows, Defender / search indexers can briefly lock settings.json.
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp, &path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    Err(last_err.unwrap().into())
 }
 
 fn normalize_settings(s: &mut Settings) {
@@ -386,6 +403,11 @@ fn normalize_settings(s: &mut Settings) {
     }
     if let Some(sp) = &mut s.last_speed {
         *sp = sp.clamp(0.1, 5.0);
+    }
+    if s.bg_video_suspend_secs < -1 {
+        s.bg_video_suspend_secs = -1;
+    } else if s.bg_video_suspend_secs > 3600 {
+        s.bg_video_suspend_secs = 3600;
     }
 }
 
@@ -414,7 +436,9 @@ pub fn update_settings(f: impl FnOnce(&mut Settings)) {
     let _w = WRITE.lock();
     let mut s = (*settings_snapshot()).clone();
     f(&mut s);
-    let _ = write_settings_file(&s);
+    if let Err(e) = write_settings_file(&s) {
+        eprintln!("streamtube: could not write settings.json: {e}");
+    }
     let _ = save_setting_json("settings", &s);
     let mut current = settings_lock().write();
     if current.history_enabled != s.history_enabled {
@@ -530,6 +554,7 @@ const TABLES: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value
 /// every row that can still be read, and the damaged file is kept beside it.
 fn open_checked(path: &std::path::Path) -> Connection {
     let conn = Connection::open(path).expect("open db");
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
     if !check_says_damaged(conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))) {
         return conn;
     }
@@ -553,7 +578,9 @@ fn open_checked(path: &std::path::Path) -> Connection {
     let side = |base: &std::path::Path, ext: &str| PathBuf::from(format!("{}{ext}", base.display()));
     let reopen = |why: &str| {
         eprintln!("streamtube: {why}; keeping the database as it is");
-        Connection::open(path).expect("open db")
+        let c = Connection::open(path).expect("open db");
+        let _ = c.busy_timeout(std::time::Duration::from_secs(5));
+        c
     };
     if std::fs::rename(path, &damaged).is_err() {
         let _ = std::fs::remove_file(&fresh);
@@ -579,7 +606,9 @@ fn open_checked(path: &std::path::Path) -> Connection {
         let _ = std::fs::remove_file(&fresh);
         return reopen("couldn't put the rebuilt database in place");
     }
-    Connection::open(path).expect("open db")
+    let c = Connection::open(path).expect("open db");
+    let _ = c.busy_timeout(std::time::Duration::from_secs(5));
+    c
 }
 
 /// Whether the result of `PRAGMA quick_check` means the file is damaged. A check
@@ -652,8 +681,9 @@ fn db() -> &'static Mutex<Connection> {
     DB.get_or_init(|| {
         let conn = open_checked(&data_dir().join("streamtube.db"));
         // WAL mode is crash-safe with synchronous=NORMAL and avoids an fsync
-        // on every 5-second playback progress save.
-        conn.execute_batch(&format!("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; {TABLES}"))
+        // on every 5-second playback progress save; busy_timeout prevents transient
+        // SQLITE_BUSY crashes during startup or AV scanning.
+        conn.execute_batch(&format!("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; {TABLES}"))
         .expect("init db");
         migrate_history_sync(&conn);
         // built-in playlists
@@ -712,6 +742,142 @@ pub fn kv_set(key: &str, v: &str) {
     let _ = save_setting_json(key, &v);
 }
 
+const DPAPI_PREFIX: &str = "dpapi:";
+
+/// Encrypts a sensitive credential string for the current Windows user with DPAPI.
+/// Non-Windows platforms rely on 0600 file permissions and pass the string through.
+pub(crate) fn protect_secret(plain: &str) -> String {
+    if plain.is_empty() {
+        return String::new();
+    }
+    #[cfg(windows)]
+    {
+        if let Some(encoded) = dpapi_protect(plain.as_bytes()) {
+            return format!("{DPAPI_PREFIX}{encoded}");
+        }
+    }
+    plain.to_string()
+}
+
+/// Decrypts a credential stored by [`protect_secret`], while remaining backwards
+/// compatible with legacy plaintext values.
+pub(crate) fn unprotect_secret(stored: &str) -> Option<String> {
+    if stored.is_empty() {
+        return None;
+    }
+    if let Some(encoded) = stored.strip_prefix(DPAPI_PREFIX) {
+        #[cfg(windows)]
+        {
+            return dpapi_unprotect(encoded);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = encoded;
+            return None;
+        }
+    }
+    Some(stored.to_string())
+}
+
+#[cfg(windows)]
+fn dpapi_protect(data: &[u8]) -> Option<String> {
+    use base64::Engine;
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            data_descr: *const u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut std::ffi::c_void,
+            prompt_struct: *const std::ffi::c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    let len = u32::try_from(data.len()).ok()?;
+    let input = DataBlob { cb_data: len, pb_data: data.as_ptr() as *mut u8 };
+    let mut output = DataBlob { cb_data: 0, pb_data: std::ptr::null_mut() };
+    // SAFETY: `input` points to valid memory for the duration of the call and `output`
+    // is allocated by DPAPI and freed below via `LocalFree`.
+    let ok = unsafe {
+        CryptProtectData(
+            &input,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 || output.pb_data.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) }.to_vec();
+    unsafe { LocalFree(output.pb_data.cast()) };
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+#[cfg(windows)]
+fn dpapi_unprotect(encoded: &str) -> Option<String> {
+    use base64::Engine;
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            data_descr: *mut *mut u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut std::ffi::c_void,
+            prompt_struct: *const std::ffi::c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(hmem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    }
+    let cipher = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+    let len = u32::try_from(cipher.len()).ok()?;
+    let input = DataBlob { cb_data: len, pb_data: cipher.as_ptr() as *mut u8 };
+    let mut output = DataBlob { cb_data: 0, pb_data: std::ptr::null_mut() };
+    // SAFETY: `input` points to valid memory for the duration of the call and `output`
+    // is allocated by DPAPI and freed below via `LocalFree`.
+    let ok = unsafe {
+        CryptUnprotectData(
+            &input,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        )
+    };
+    if ok == 0 || output.pb_data.is_null() {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) }.to_vec();
+    unsafe { LocalFree(output.pb_data.cast()) };
+    String::from_utf8(bytes).ok()
+}
+
 // ───────────────────────── subscriptions & profiles ─────────────────────────
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -723,13 +889,13 @@ pub struct Subscription {
 
 pub fn subscriptions() -> Vec<Subscription> {
     let conn = db().lock();
-    let mut st = conn
-        .prepare("SELECT channel_id, name, avatar FROM subscriptions ORDER BY name COLLATE NOCASE")
-        .unwrap();
-    st.query_map([], |r| Ok(Subscription { channel_id: r.get(0)?, name: r.get(1)?, avatar: r.get(2)? }))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect()
+    let Ok(mut st) = conn.prepare("SELECT channel_id, name, avatar FROM subscriptions ORDER BY name COLLATE NOCASE") else {
+        return Vec::new();
+    };
+    let Ok(rows) = st.query_map([], |r| Ok(Subscription { channel_id: r.get(0)?, name: r.get(1)?, avatar: r.get(2)? })) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
 }
 
 pub fn is_subscribed(channel_id: &str) -> bool {
@@ -768,15 +934,19 @@ pub struct Profile {
 
 pub fn profiles() -> Vec<Profile> {
     let conn = db().lock();
-    let mut st = conn.prepare("SELECT id, name, color FROM profiles ORDER BY id").unwrap();
-    let mut ps: Vec<Profile> = st
-        .query_map([], |r| Ok(Profile { id: r.get(0)?, name: r.get(1)?, color: r.get::<_, i64>(2)? as u32, channels: vec![] }))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect();
+    let Ok(mut st) = conn.prepare("SELECT id, name, color FROM profiles ORDER BY id") else {
+        return Vec::new();
+    };
+    let Ok(rows) = st.query_map([], |r| Ok(Profile { id: r.get(0)?, name: r.get(1)?, color: r.get::<_, i64>(2)? as u32, channels: vec![] })) else {
+        return Vec::new();
+    };
+    let mut ps: Vec<Profile> = rows.filter_map(Result::ok).collect();
     for p in ps.iter_mut() {
-        let mut st = conn.prepare("SELECT channel_id FROM profile_channels WHERE profile_id=?1").unwrap();
-        p.channels = st.query_map([p.id], |r| r.get(0)).unwrap().filter_map(Result::ok).collect();
+        if let Ok(mut st) = conn.prepare("SELECT channel_id FROM profile_channels WHERE profile_id=?1") {
+            if let Ok(chans) = st.query_map([p.id], |r| r.get(0)) {
+                p.channels = chans.filter_map(Result::ok).collect();
+            }
+        }
     }
     ps
 }
@@ -947,35 +1117,38 @@ pub fn history_progress_queued(video_id: &str, progress: f64, duration: f64, wai
 
 pub fn history_list(query: &str, limit: usize) -> Vec<HistoryEntry> {
     let conn = db().lock();
-    let mut st = conn
-        .prepare("SELECT json, watched_at, progress, duration FROM history ORDER BY watched_at DESC")
-        .unwrap();
+    let Ok(mut st) = conn.prepare("SELECT json, watched_at, progress, duration FROM history ORDER BY watched_at DESC") else {
+        return Vec::new();
+    };
     let q = query.to_lowercase();
-    st.query_map([], |r| {
+    let Ok(rows) = st.query_map([], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?, r.get::<_, f64>(3)?))
-    })
-    .unwrap()
-    .filter_map(Result::ok)
-    .filter_map(|(j, t, p, d)| {
-        let mut v: VideoItem = serde_json::from_str(&j).ok()?;
-        // entries saved before names were kept on one line
-        crate::api::json::one_line(&mut v.title);
-        crate::api::json::one_line(&mut v.channel_name);
-        Some(HistoryEntry { video: v, watched_at: t, progress: p, duration: d })
-    })
-    .filter(|h| q.is_empty() || h.video.title.to_lowercase().contains(&q) || h.video.channel_name.to_lowercase().contains(&q))
-    .take(limit)
-    .collect()
+    }) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok)
+        .filter_map(|(j, t, p, d)| {
+            let mut v: VideoItem = serde_json::from_str(&j).ok()?;
+            // entries saved before names were kept on one line
+            crate::api::json::one_line(&mut v.title);
+            crate::api::json::one_line(&mut v.channel_name);
+            Some(HistoryEntry { video: v, watched_at: t, progress: p, duration: d })
+        })
+        .filter(|h| q.is_empty() || h.video.title.to_lowercase().contains(&q) || h.video.channel_name.to_lowercase().contains(&q))
+        .take(limit)
+        .collect()
 }
 
 /// video_id -> (progress, duration)
 pub fn progress_map() -> HashMap<String, (f64, f64)> {
     let conn = db().lock();
-    let mut st = conn.prepare("SELECT video_id, progress, duration FROM history").unwrap();
-    st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, f64>(1)?, r.get::<_, f64>(2)?))))
-        .unwrap()
-        .filter_map(Result::ok)
-        .collect()
+    let Ok(mut st) = conn.prepare("SELECT video_id, progress, duration FROM history") else {
+        return HashMap::new();
+    };
+    let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, f64>(1)?, r.get::<_, f64>(2)?)))) else {
+        return HashMap::new();
+    };
+    rows.filter_map(Result::ok).collect()
 }
 
 /// A video counts as watched once 90% of its length has played. A video with
@@ -988,10 +1161,13 @@ pub fn is_watched(progress: f64, duration: f64) -> bool {
 /// history table can take a moment, so callers do this off the UI thread.
 pub fn watched_ids() -> HashSet<String> {
     let conn = db().lock();
-    let mut st = conn
-        .prepare("SELECT video_id FROM history WHERE duration > 0 AND progress >= duration * 0.9")
-        .unwrap();
-    st.query_map([], |r| r.get::<_, String>(0)).unwrap().filter_map(Result::ok).collect()
+    let Ok(mut st) = conn.prepare("SELECT video_id FROM history WHERE duration > 0 AND progress >= duration * 0.9") else {
+        return HashSet::new();
+    };
+    let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) else {
+        return HashSet::new();
+    };
+    rows.filter_map(Result::ok).collect()
 }
 
 pub fn playback_position(video_id: &str) -> Option<(f64, f64)> {
@@ -1427,14 +1603,14 @@ pub struct LocalPlaylist {
 
 pub fn playlists() -> Vec<LocalPlaylist> {
     let conn = db().lock();
-    let mut st = conn
-        .prepare(
-            "SELECT p.id, p.name, p.protected, (SELECT COUNT(*) FROM playlist_items i WHERE i.playlist_id=p.id),
-                    (SELECT json FROM playlist_items i WHERE i.playlist_id=p.id ORDER BY position LIMIT 1)
-             FROM playlists p ORDER BY p.protected DESC, p.created_at",
-        )
-        .unwrap();
-    st.query_map([], |r| {
+    let Ok(mut st) = conn.prepare(
+        "SELECT p.id, p.name, p.protected, (SELECT COUNT(*) FROM playlist_items i WHERE i.playlist_id=p.id),
+                (SELECT json FROM playlist_items i WHERE i.playlist_id=p.id ORDER BY position LIMIT 1)
+         FROM playlists p ORDER BY p.protected DESC, p.created_at",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = st.query_map([], |r| {
         let j: Option<String> = r.get(4)?;
         Ok(LocalPlaylist {
             id: r.get(0)?,
@@ -1443,10 +1619,10 @@ pub fn playlists() -> Vec<LocalPlaylist> {
             count: r.get::<_, i64>(3)? as usize,
             thumbnail: j.and_then(|j| serde_json::from_str::<VideoItem>(&j).ok()).map(|v| v.thumbnail),
         })
-    })
-    .unwrap()
-    .filter_map(Result::ok)
-    .collect()
+    }) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
 }
 
 pub fn playlist_create(name: &str) -> i64 {
@@ -1474,12 +1650,13 @@ pub fn playlist_delete(id: i64) {
 
 pub fn playlist_items(id: i64) -> Vec<VideoItem> {
     let conn = db().lock();
-    let mut st = conn
-        .prepare("SELECT json FROM playlist_items WHERE playlist_id=?1 ORDER BY position")
-        .unwrap();
-    st.query_map([id], |r| r.get::<_, String>(0))
-        .unwrap()
-        .filter_map(Result::ok)
+    let Ok(mut st) = conn.prepare("SELECT json FROM playlist_items WHERE playlist_id=?1 ORDER BY position") else {
+        return Vec::new();
+    };
+    let Ok(rows) = st.query_map([id], |r| r.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok)
         .filter_map(|j| serde_json::from_str(&j).ok())
         .collect()
 }
@@ -1538,10 +1715,13 @@ pub fn playlist_move(id: i64, video_id: &str, delta: i64) {
 
 pub fn saved_playlists() -> Vec<crate::api::types::PlaylistItem> {
     let conn = db().lock();
-    let mut st = conn.prepare("SELECT json FROM saved_playlists ORDER BY added_at DESC").unwrap();
-    st.query_map([], |r| r.get::<_, String>(0))
-        .unwrap()
-        .filter_map(Result::ok)
+    let Ok(mut st) = conn.prepare("SELECT json FROM saved_playlists ORDER BY added_at DESC") else {
+        return Vec::new();
+    };
+    let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok)
         .filter_map(|j| serde_json::from_str(&j).ok())
         .collect()
 }
@@ -1678,6 +1858,29 @@ mod settings_tests {
         assert_eq!(s.blocked_keywords, vec!["spoiler".to_string()]);
         assert_eq!(s.sb_actions.get("sponsor").map(String::as_str), Some("ask"));
         assert_eq!(s.default_quality, Settings::default().default_quality);
+    }
+
+    #[test]
+    fn secret_protection_round_trips_and_reads_legacy_plaintext() {
+        assert_eq!(protect_secret(""), "");
+        assert_eq!(unprotect_secret(""), None);
+        assert_eq!(unprotect_secret("legacy-plain"), Some("legacy-plain".into()));
+        let protected = protect_secret("SAPISID=abc; SID=123");
+        assert_eq!(unprotect_secret(&protected).as_deref(), Some("SAPISID=abc; SID=123"));
+        #[cfg(not(windows))]
+        assert_eq!(unprotect_secret("dpapi:abc"), None);
+    }
+
+    #[test]
+    fn bg_video_suspend_secs_defaults_and_clamps() {
+        let mut s = settings_from_value(serde_json::json!({}));
+        assert_eq!(s.bg_video_suspend_secs, 60);
+        s.bg_video_suspend_secs = -5;
+        normalize_settings(&mut s);
+        assert_eq!(s.bg_video_suspend_secs, -1);
+        s.bg_video_suspend_secs = 9999;
+        normalize_settings(&mut s);
+        assert_eq!(s.bg_video_suspend_secs, 3600);
     }
 
     #[test]

@@ -97,6 +97,10 @@ pub(crate) fn flush_watch_history(cx: &mut App) {
         return;
     }
     cx.set_global(WatchHistoryFlushed);
+    // Persist playback position across all tab players (including direct quit via updater/menu).
+    for tab in player::controller::tab_players(cx) {
+        tab.update(cx, |p, _| p.save_progress(true));
+    }
     player::controller::player(cx).update(cx, |p, _| p.finish_playback_history());
     // The network worker does not depend on the UI thread. GPUI only allows
     // 200 ms for async quit handlers, so wait here with a bounded exit delay.
@@ -107,14 +111,31 @@ pub(crate) fn flush_watch_history(cx: &mut App) {
     }
 }
 
+/// Ensures loopback addresses are listed in `var` without wiping existing entries.
+fn append_loopback_no_proxy(var: &str) {
+    let existing = std::env::var(var).unwrap_or_default();
+    let mut items: Vec<String> = existing
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    for host in ["127.0.0.1", "localhost", "::1"] {
+        if !items.iter().any(|h| h.eq_ignore_ascii_case(host)) {
+            items.push(host.to_string());
+        }
+    }
+    // SAFETY: called from main before any other thread starts.
+    unsafe {
+        std::env::set_var(var, items.join(","));
+    }
+}
+
 fn main() {
     perf::mark("main");
     // the local stream proxy must never be reached through the user's proxy
-    // SAFETY: set before any other thread starts
-    unsafe {
-        std::env::set_var("no_proxy", "127.0.0.1,localhost,::1");
-        std::env::set_var("NO_PROXY", "127.0.0.1,localhost,::1");
-    }
+    append_loopback_no_proxy("no_proxy");
+    append_loopback_no_proxy("NO_PROXY");
     perf::init();
     // one running app: a second launch (e.g. a clicked streamtube: link) hands over and
     // exits before it opens the database the running one is using
@@ -124,6 +145,8 @@ fn main() {
     }
     store::init();
     api::web::sweep_cookie_files();
+    api::web::sweep_signin_profiles();
+    player::controller::sweep_playback_cache();
     perf::mark("store");
     display::choose();
     perf::mark("display");
@@ -204,6 +227,7 @@ fn main() {
             }
             cx.on_app_quit(|cx| {
                 idle_inhibit::release(cx);
+                links::cleanup_instance_file();
                 std::future::ready(())
             })
             .detach();
@@ -212,9 +236,6 @@ fn main() {
                 // the picture-in-picture window alone doesn't keep the app running
                 let pip = ui::pip::handle(cx);
                 if cx.windows().iter().all(|w| Some(*w) == pip) {
-                    for player in player::controller::tab_players(cx) {
-                        player.update(cx, |p, _| p.save_progress(true));
-                    }
                     flush_watch_history(cx);
                     idle_inhibit::release(cx);
                     cx.quit();

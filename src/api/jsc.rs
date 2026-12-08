@@ -16,9 +16,12 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-const EJS_RELEASE: &str = "https://github.com/yt-dlp/ejs/releases/latest/download";
+const EJS_RELEASE_API: &str = "https://api.github.com/repos/yt-dlp/ejs/releases/latest";
+const EJS_DOWNLOAD_PREFIX: &str = "https://github.com/yt-dlp/ejs/releases/download/";
 const LIB_SCRIPT: &str = "yt.solver.lib.min.js";
 const CORE_SCRIPT: &str = "yt.solver.core.min.js";
+const BUNDLED_LIB: &str = include_str!("../../third_party/ejs/yt.solver.lib.min.js");
+const BUNDLED_CORE: &str = include_str!("../../third_party/ejs/yt.solver.core.min.js");
 /// A solve takes an external runtime about a second; a wedged one is killed after this.
 const RUN_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a downloaded solver script is used before looking for a newer release.
@@ -216,9 +219,39 @@ type Scripts = Arc<(String, String)>;
 
 static SCRIPTS: Mutex<Option<(Scripts, Instant)>> = Mutex::new(None);
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn fetch_verified_script(release: &Value, name: &str) -> Result<String> {
+    let asset = release
+        .get("assets")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().find(|x| x.get("name").and_then(Value::as_str) == Some(name)))
+        .ok_or_else(|| anyhow!("{name} missing from ejs release"))?;
+    let url = asset
+        .get("browser_download_url")
+        .and_then(Value::as_str)
+        .filter(|u| u.starts_with(EJS_DOWNLOAD_PREFIX))
+        .ok_or_else(|| anyhow!("unexpected download URL for {name}"))?;
+    let expected = asset
+        .get("digest")
+        .and_then(Value::as_str)
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| anyhow!("GitHub gave no SHA-256 digest for {name}"))?;
+    let code = http::get_text(url)?;
+    if sha256_hex(code.as_bytes()) != expected {
+        return Err(anyhow!("checksum mismatch for {name}"));
+    }
+    Ok(code)
+}
+
 /// The solver's lib and core scripts: from the data directory when they are
-/// less than a week old, otherwise the latest release (the old copy is kept
-/// when the download fails).
+/// less than a week old, otherwise the latest SHA-256 verified release (falling
+/// back to the cached copy or the bundled scripts when offline or unverified).
 fn scripts() -> Result<Scripts> {
     if let Some((s, t)) = SCRIPTS.lock().clone() {
         if t.elapsed() < Duration::from_secs(24 * 3600) {
@@ -227,28 +260,38 @@ fn scripts() -> Result<Scripts> {
     }
     let dir = crate::store::data_dir().join("ejs");
     let _ = std::fs::create_dir_all(&dir);
-    let load = |name: &str| -> Result<String> {
-        let path = dir.join(name);
-        let fresh = std::fs::metadata(&path)
+    let is_fresh = |name: &str| {
+        std::fs::metadata(dir.join(name))
             .and_then(|m| m.modified())
             .ok()
             .and_then(|m| m.elapsed().ok())
-            .is_some_and(|age| age < SCRIPT_MAX_AGE);
-        if fresh {
-            if let Ok(s) = std::fs::read_to_string(&path) {
-                return Ok(s);
-            }
-        }
-        match http::get_text(&format!("{EJS_RELEASE}/{name}")) {
-            Ok(code) if code.contains("jsc") || code.len() > 1000 => {
-                let _ = std::fs::write(&path, &code);
-                Ok(code)
-            }
-            Ok(_) => Err(anyhow!("unexpected content for {name}")),
-            Err(e) => std::fs::read_to_string(&path).map_err(|_| e).context(format!("downloading {name}")),
-        }
+            .is_some_and(|age| age < SCRIPT_MAX_AGE)
     };
-    let s = Arc::new((load(LIB_SCRIPT)?, load(CORE_SCRIPT)?));
+    let release = (!is_fresh(LIB_SCRIPT) || !is_fresh(CORE_SCRIPT))
+        .then(|| http::get_json(EJS_RELEASE_API).ok())
+        .flatten();
+    let load = |name: &str, bundled: &str| -> String {
+        let path = dir.join(name);
+        if is_fresh(name) {
+            if let Ok(s) = std::fs::read_to_string(&path) {
+                return s;
+            }
+        }
+        if let Some(rel) = release.as_ref() {
+            match fetch_verified_script(rel, name) {
+                Ok(code) => {
+                    let tmp = dir.join(format!("{name}.tmp"));
+                    if std::fs::write(&tmp, &code).is_ok() {
+                        let _ = std::fs::rename(&tmp, &path);
+                    }
+                    return code;
+                }
+                Err(e) => eprintln!("[jsc] verified fetch failed for {name}: {e}; using local copy"),
+            }
+        }
+        std::fs::read_to_string(&path).unwrap_or_else(|_| bundled.to_string())
+    };
+    let s = Arc::new((load(LIB_SCRIPT, BUNDLED_LIB), load(CORE_SCRIPT, BUNDLED_CORE)));
     *SCRIPTS.lock() = Some((s.clone(), Instant::now()));
     Ok(s)
 }
@@ -271,9 +314,8 @@ fn solved_cache() -> &'static SolvedCache {
 /// cached per player, so a video whose challenges were seen before costs no
 /// process start.
 pub fn solve(player: &Player, n: &[String], sig: &[String]) -> Result<Solved> {
-    let mut out = Solved::default();
-    let (mut todo_n, mut todo_sig) = (Vec::new(), Vec::new());
-    {
+    let collect_missing = |out: &mut Solved| -> (Vec<String>, Vec<String>) {
+        let (mut todo_n, mut todo_sig) = (Vec::new(), Vec::new());
         let cache = solved_cache().lock();
         for c in n {
             match cache.get(&(player.id.clone(), false, c.clone())) {
@@ -291,9 +333,22 @@ pub fn solve(player: &Player, n: &[String], sig: &[String]) -> Result<Solved> {
                 None => todo_sig.push(c.clone()),
             }
         }
+        todo_n.sort_unstable();
+        todo_n.dedup();
+        todo_sig.sort_unstable();
+        todo_sig.dedup();
+        (todo_n, todo_sig)
+    };
+    let mut out = Solved::default();
+    let (todo_n, todo_sig) = collect_missing(&mut out);
+    if todo_n.is_empty() && todo_sig.is_empty() {
+        return Ok(out);
     }
-    todo_n.dedup();
-    todo_sig.dedup();
+    // Serialize uncached solves so concurrent tabs do not spawn duplicate 64 MiB QuickJS
+    // or external JS runtime runs for the same challenge set.
+    static SOLVE_LOCK: Mutex<()> = Mutex::new(());
+    let _solve_guard = SOLVE_LOCK.lock();
+    let (todo_n, todo_sig) = collect_missing(&mut out);
     if todo_n.is_empty() && todo_sig.is_empty() {
         return Ok(out);
     }
@@ -321,6 +376,12 @@ pub fn solve(player: &Player, n: &[String], sig: &[String]) -> Result<Solved> {
     }
     let responses = v.get("responses").and_then(Value::as_array).ok_or_else(|| anyhow!("solver: no responses"))?;
     let mut cache = solved_cache().lock();
+    if cache.len() > 4096 {
+        cache.retain(|(pid, _, _), _| pid == &player.id);
+        if cache.len() > 4096 {
+            cache.clear();
+        }
+    }
     for (req, resp) in requests.iter().zip(responses) {
         let is_sig = req["type"] == "sig";
         if resp.get("type").and_then(Value::as_str) == Some("error") {
@@ -411,6 +472,8 @@ fn run_embedded(program: String) -> Result<String> {
     let worker = std::thread::Builder::new().name("quickjs".into()).stack_size(64 << 20).spawn(move || -> Result<String> {
         let rt = Runtime::new().context("QuickJS runtime")?;
         rt.set_max_stack_size(48 << 20);
+        let started = Instant::now();
+        rt.set_interrupt_handler(Some(Box::new(move || started.elapsed() > RUN_TIMEOUT)));
         let ctx = Context::full(&rt).context("QuickJS context")?;
         ctx.with(|ctx| {
             let logged = std::rc::Rc::new(std::cell::RefCell::new(String::new()));

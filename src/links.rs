@@ -9,7 +9,11 @@ use std::time::Duration;
 /// `streamtube://www.youtube.com/watch?v=…`; anything else is returned unchanged.
 pub fn normalize(arg: &str) -> String {
     let a = arg.trim().trim_matches('"');
-    let Some(rest) = a.strip_prefix("streamtube:").or_else(|| a.strip_prefix("STREAMTUBE:")) else {
+    let Some(rest) = a
+        .get(..11)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("streamtube:"))
+        .map(|_| &a[11..])
+    else {
         return a.to_string();
     };
     let rest = rest.trim_start_matches('/');
@@ -89,11 +93,31 @@ pub fn register_scheme() {
             crate::api::streams::hide_window(&mut c);
             c.output().map(|o| o.status.success()).unwrap_or(false)
         };
-        if reg(&["query", &format!(r"{key}\shell\open\command"), "/ve"]) {
-            return; // registered already (by the installer or an earlier run)
-        }
         let exe = exe.to_string_lossy();
         let cmd = format!("\"{exe}\" \"%1\"");
+        let query_cmd = || -> Option<String> {
+            let mut c = Command::new("reg");
+            c.args(["query", &format!(r"{key}\shell\open\command"), "/ve"]);
+            crate::api::streams::hide_window(&mut c);
+            let out = c.output().ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let text = String::from_utf8_lossy(&out.stdout);
+            text.lines()
+                .find_map(|l| l.split_once("REG_SZ").map(|(_, rhs)| rhs.trim().to_string()))
+        };
+        if let Some(existing) = query_cmd() {
+            let target_exe = existing
+                .trim()
+                .strip_prefix('"')
+                .and_then(|rest| rest.split('"').next())
+                .or_else(|| existing.split_whitespace().next())
+                .unwrap_or("");
+            if existing.eq_ignore_ascii_case(&cmd) || (!target_exe.is_empty() && std::path::Path::new(target_exe).is_file()) {
+                return; // already registered to this copy or another existing installation
+            }
+        }
         let _ = reg(&["add", key, "/ve", "/d", "URL:Stream Tube", "/f"])
             && reg(&["add", key, "/v", "URL Protocol", "/d", "", "/f"])
             && reg(&["add", &format!(r"{key}\DefaultIcon"), "/ve", "/d", &format!("{exe},0"), "/f"])
@@ -128,6 +152,17 @@ pub(crate) fn process_alive(pid: u32) -> bool {
     #[cfg(not(windows))]
     {
         std::path::Path::new(&format!("/proc/{pid}")).exists() || !std::path::Path::new("/proc/self").exists()
+    }
+}
+
+/// Removes the instance port file if it belongs to this process.
+pub fn cleanup_instance_file() {
+    let path = port_file();
+    if let Ok(s) = std::fs::read_to_string(&path) {
+        let pid = s.split_whitespace().nth(1).and_then(|p| p.parse::<u32>().ok());
+        if pid == Some(std::process::id()) {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -212,6 +247,7 @@ mod tests {
         assert_eq!(normalize("streamtube:https://youtu.be/abc"), "https://youtu.be/abc");
         assert_eq!(normalize("streamtube://https:/youtu.be/abc"), "https://youtu.be/abc");
         assert_eq!(normalize("streamtube://www.youtube.com/watch?v=abc"), "https://www.youtube.com/watch?v=abc");
+        assert_eq!(normalize("StreamTube://www.youtube.com/watch?v=abc"), "https://www.youtube.com/watch?v=abc");
         assert_eq!(normalize("https://youtu.be/abc"), "https://youtu.be/abc");
     }
 }

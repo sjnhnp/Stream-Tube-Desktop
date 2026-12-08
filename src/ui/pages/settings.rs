@@ -86,6 +86,12 @@ impl SettingsPage {
             subs.push(cx.subscribe_in(&st, window, move |this: &mut Self, st, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                     let v = st.read(cx).value().trim().to_string();
+                    if key == "proxy" {
+                        if let Err(err) = crate::api::http::validate_proxy(&v) {
+                            toast(cx, tf!("Invalid proxy URL: {0}", err));
+                            return;
+                        }
+                    }
                     let changed = key == "sb_user_id" && v != store::settings_snapshot().sb_user_id;
                     store::update_settings(|s| setter(s, v));
                     if changed {
@@ -566,6 +572,20 @@ impl SettingsPage {
         card(cx)
             .children(note)
             .child(row("Background play", "Keep playing when the window is minimized (off: pause, resume on restore)", switch("bgp", s.background_play, |s, v| s.background_play = v, cx), cx))
+            .when(cfg!(windows) && s.background_play, |card| {
+                card.child(row(
+                    "Pause video in background",
+                    "Stop decoding video while minimized or in the tray to save CPU/GPU; choose Never for instant resume",
+                    self.choice(
+                        "bg-video-suspend",
+                        &[(60i32, "After 1 minute"), (-1i32, "Never"), (0i32, "Immediately")],
+                        s.bg_video_suspend_secs,
+                        |s, v| s.bg_video_suspend_secs = v,
+                        cx,
+                    ),
+                    cx,
+                ))
+            })
             .child(row(
                 "Independent tab playback",
                 "Play up to three tabs at once. Restart Stream Tube to apply.",
@@ -1319,7 +1339,7 @@ impl SettingsPage {
         let s = store::settings_snapshot();
         let mpv = crate::player::mpv::available();
         card(cx)
-            .child(row("Stream Tube", &tf!("Version {0}", env!("CARGO_PKG_VERSION")), div(), cx))
+            .child(row("Stream Tube", &tf!("Version {0}", crate::updater::current_version()), div(), cx))
             .child(row("Video engine", if mpv { "libmpv" } else if cfg!(windows) { "libmpv-2.dll not found" } else { "libmpv not found (install the libmpv package)" }, div(), cx))
             .child(row("yt-dlp", self.ytdlp_version.as_deref().unwrap_or("not installed"), div(), cx))
             .child({

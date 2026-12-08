@@ -75,6 +75,11 @@ impl RenderImage {
             .map(|frame| frame.buffer().as_raw().as_slice())
     }
 
+    /// Stream Tube patch: reclaim the backing pixel buffer after the image has been dropped from all atlases.
+    pub fn into_raw_bytes(mut self) -> Option<Vec<u8>> {
+        self.data.pop().map(|frame| frame.into_buffer().into_raw())
+    }
+
     /// Get the size of this image, in pixels.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
         self.data

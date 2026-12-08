@@ -103,7 +103,7 @@ pub fn apply(cx: &mut App) {
 }
 
 #[cfg(windows)]
-fn resource_id(accent: u32) -> u16 {
+pub(crate) fn resource_id(accent: u32) -> u16 {
     ACCENTS.iter().position(|a| *a == accent).map(|i| 101 + i as u16).unwrap_or(1)
 }
 
@@ -121,6 +121,7 @@ pub fn set_window_icon(window: &Window, accent: u32) {
         fn GetModuleHandleW(name: *const u16) -> isize;
     }
     const IMAGE_ICON: u32 = 1;
+    const LR_SHARED: u32 = 0x8000;
     const WM_SETICON: u32 = 0x0080;
     const SM_CXICON: i32 = 11;
     const SM_CXSMICON: i32 = 49;
@@ -131,8 +132,8 @@ pub fn set_window_icon(window: &Window, accent: u32) {
         let inst = GetModuleHandleW(std::ptr::null());
         let big_size = GetSystemMetrics(SM_CXICON).max(32);
         let small_size = GetSystemMetrics(SM_CXSMICON).max(16);
-        let big = LoadImageW(inst, id, IMAGE_ICON, big_size, big_size, 0);
-        let small = LoadImageW(inst, id, IMAGE_ICON, small_size, small_size, 0);
+        let big = LoadImageW(inst, id, IMAGE_ICON, big_size, big_size, LR_SHARED);
+        let small = LoadImageW(inst, id, IMAGE_ICON, small_size, small_size, LR_SHARED);
         if big != 0 {
             SendMessageW(w.hwnd.get(), WM_SETICON, 1, big);
         }
@@ -150,38 +151,46 @@ fn update_shortcuts(accent: u32) {
     // the exe's timestamp are part of what "already done" means
     let built = std::fs::metadata(&exe).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
     let exe = exe.display().to_string();
-    let key = format!("{exe}|{accent:06x}|{}|{built}", env!("CARGO_PKG_VERSION"));
+    let key = format!("{exe}|{accent:06x}|{}|{built}", crate::updater::current_version());
     if crate::store::kv_get("shortcut_icon").as_deref() == Some(key.as_str()) {
         return;
     }
     let id = resource_id(accent);
     std::thread::spawn(move || {
-        // .lnk files are COM objects; PowerShell's WScript.Shell edits them simply
+        // .lnk files are COM objects; PowerShell's WScript.Shell edits them without
+        // requiring -ExecutionPolicy Bypass (which only applies to .ps1 script files).
         let script = format!(
             r#"$exe = '{exe}'
+$target = "$exe,-{id}"
+$changed = $false
 $shell = New-Object -ComObject WScript.Shell
 $dirs = @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath('Programs'), (Join-Path $env:APPDATA 'Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar'))
 foreach ($d in $dirs) {{
   if (-not (Test-Path $d)) {{ continue }}
   Get-ChildItem -Path $d -Filter *.lnk -Recurse -Depth 1 -ErrorAction SilentlyContinue | ForEach-Object {{
     $l = $shell.CreateShortcut($_.FullName)
-    if ($l.TargetPath -ieq $exe) {{ $l.IconLocation = "$exe,-{id}"; $l.Save() }}
+    if ($l.TargetPath -ieq $exe -and $l.IconLocation -ine $target) {{ $l.IconLocation = $target; $l.Save(); $changed = $true }}
   }}
-}}"#,
+}}
+if ($changed) {{ Write-Output 'CHANGED' }}"#,
             exe = exe.replace('\'', "''"),
         );
         let mut c = std::process::Command::new("powershell");
-        c.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]);
+        c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
         crate::api::streams::hide_window(&mut c);
-        if c.output().map(|o| o.status.success()).unwrap_or(false) {
-            crate::store::kv_set("shortcut_icon", &key);
-            // ask Explorer to redraw icons
-            #[link(name = "shell32")]
-            unsafe extern "system" {
-                fn SHChangeNotify(event: i32, flags: u32, a: *const std::ffi::c_void, b: *const std::ffi::c_void);
+        if let Ok(out) = c.output() {
+            if out.status.success() {
+                crate::store::kv_set("shortcut_icon", &key);
+                if String::from_utf8_lossy(&out.stdout).contains("CHANGED") {
+                    // ask Explorer to redraw icons only when a shortcut actually changed
+                    #[link(name = "shell32")]
+                    unsafe extern "system" {
+                        fn SHChangeNotify(event: i32, flags: u32, a: *const std::ffi::c_void, b: *const std::ffi::c_void);
+                    }
+                    const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+                    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, 0, std::ptr::null(), std::ptr::null()) };
+                }
             }
-            const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
-            unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, 0, std::ptr::null(), std::ptr::null()) };
         }
     });
 }

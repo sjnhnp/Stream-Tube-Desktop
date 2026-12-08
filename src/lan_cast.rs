@@ -3,7 +3,7 @@ use futures::{StreamExt, channel::mpsc};
 use gpui_kit::{AnyWindowHandle, App, Global};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicUsize, Ordering}};
 use std::time::{Duration, Instant};
 
 const MAX_REQUEST_BYTES: u64 = 8192;
@@ -56,13 +56,34 @@ pub(crate) fn start(address: Ipv4Addr, window: AnyWindowHandle, cx: &mut App) ->
     let local = format!("http://{}/{}", listener.local_addr()?, secret);
     let stopped = Arc::new(AtomicBool::new(false));
     let shutdown = stopped.clone();
-    let (send, mut incoming) = mpsc::channel(8);
+    let (route_tx, mut incoming) = mpsc::channel(8);
+    let active = Arc::new(AtomicUsize::new(0));
     std::thread::Builder::new().name("lan-cast".into()).spawn(move || {
-        let mut send = send;
+        let secret = Arc::new(secret);
         while !shutdown.load(Ordering::Relaxed) {
             match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = reply(stream, &secret, |route| send.try_send(route).is_ok());
+                Ok((mut stream, _)) => {
+                    if active.load(Ordering::Relaxed) >= 8 {
+                        let _ = send(&mut stream, "503 Service Unavailable", "Stream Tube is busy.");
+                        continue;
+                    }
+                    active.fetch_add(1, Ordering::Relaxed);
+                    let active_ref = active.clone();
+                    let secret = secret.clone();
+                    let mut tx = route_tx.clone();
+                    let spawned = std::thread::Builder::new().name("lan-cast-conn".into()).spawn(move || {
+                        struct Guard(Arc<AtomicUsize>);
+                        impl Drop for Guard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::Relaxed);
+                            }
+                        }
+                        let _guard = Guard(active_ref);
+                        let _ = reply(stream, &secret, |route| tx.try_send(route).is_ok());
+                    });
+                    if spawned.is_err() {
+                        active.fetch_sub(1, Ordering::Relaxed);
+                    }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(100));

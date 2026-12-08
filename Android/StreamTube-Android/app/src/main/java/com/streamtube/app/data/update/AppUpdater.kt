@@ -139,7 +139,7 @@ class AppUpdater(
 
     private fun fetchLatestAndroidRelease(): Result<AppRelease?> = runCatching {
         val req = Request.Builder()
-            .url("https://api.github.com/repos/$REPO/releases?per_page=15")
+            .url("https://api.github.com/repos/$REPO/releases?per_page=30")
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", Http.BROWSER_UA)
             .build()

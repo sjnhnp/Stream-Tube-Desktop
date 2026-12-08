@@ -182,6 +182,10 @@ fn animated(bytes: &[u8]) -> Option<smallvec::SmallVec<[image::Frame; 1]>> {
 
 /// Decoded images above this are freed, least recently shown first.
 const BUDGET_BYTES: usize = 48 * 1024 * 1024;
+/// Hard ceiling while scrolling on the same page before evicting off-screen images.
+const SCROLL_TRIM_BYTES: usize = 72 * 1024 * 1024;
+/// Retry failed image downloads after this cooldown instead of caching errors forever.
+const FAILED_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
 struct Entry {
     item: Slot,
@@ -190,6 +194,7 @@ struct Entry {
     /// render counter when it was last drawn (orders entries of the same generation)
     used_tick: u64,
     bytes: usize,
+    failed_at: Option<std::time::Instant>,
 }
 
 pub struct LruImageCache {
@@ -219,8 +224,7 @@ pub fn init(cx: &mut App) -> Entity<LruImageCache> {
                     .collect();
                 sizes.sort_by(|a, b| b.0.cmp(&a.0));
                 let total: usize = sizes.iter().map(|s| s.0).sum();
-                format!("images={} decoded={}MB largest={:?}
-", sizes.len(), total / 1048576, sizes.iter().take(5).map(|s| &s.1).collect::<Vec<_>>())
+                format!("images={} decoded={}MB largest={:?}\n", sizes.len(), total / 1048576, sizes.iter().take(5).map(|s| &s.1).collect::<Vec<_>>())
             });
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
@@ -247,14 +251,39 @@ impl ImageCache for LruImageCache {
     fn load(&mut self, resource: &Resource, window: &mut Window, cx: &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         self.tick += 1;
         let (g, t) = (self.gen_, self.tick);
-        let e = self.items.entry(key(resource)).or_insert_with(|| Entry { item: Slot::new(resource, cx), used_gen: g, used_tick: t, bytes: 0 });
+        let k = key(resource);
+        let retry_failed = self
+            .items
+            .get(&k)
+            .and_then(|e| e.failed_at)
+            .is_some_and(|at| at.elapsed() >= FAILED_RETRY_AFTER);
+        if retry_failed {
+            self.items.remove(&k);
+        }
+        let e = self.items.entry(k).or_insert_with(|| Entry {
+            item: Slot::new(resource, cx),
+            used_gen: g,
+            used_tick: t,
+            bytes: 0,
+            failed_at: None,
+        });
         e.used_gen = g;
         e.used_tick = t;
         let r = e.item.use_image(window);
-        if e.bytes == 0 {
-            if let Some(Ok(img)) = &r {
+        let mut newly_decoded = false;
+        match &r {
+            Some(Ok(img)) if e.bytes == 0 => {
                 e.bytes = size_of(img);
+                e.failed_at = None;
+                newly_decoded = true;
             }
+            Some(Err(_)) if e.failed_at.is_none() => {
+                e.failed_at = Some(std::time::Instant::now());
+            }
+            _ => {}
+        }
+        if newly_decoded && self.total() > SCROLL_TRIM_BYTES {
+            self.trim_scrolling(k, cx);
         }
         r
     }
@@ -265,13 +294,42 @@ impl LruImageCache {
         self.items.values().map(|e| e.bytes).sum()
     }
 
+    /// Evicts oldest off-screen images while staying on a long scrolling page.
+    fn trim_scrolling(&mut self, keep_key: u64, cx: &mut App) {
+        let mut total = self.total();
+        if total <= SCROLL_TRIM_BYTES {
+            return;
+        }
+        let min_active_tick = self.tick.saturating_sub(128);
+        let mut cands: Vec<(u64, u64, u64)> = self
+            .items
+            .iter()
+            .filter(|(&k, e)| k != keep_key && e.used_tick < min_active_tick && e.bytes > 0)
+            .map(|(&k, e)| (e.used_gen, e.used_tick, k))
+            .collect();
+        cands.sort_unstable();
+        for (_, _, k) in cands {
+            if total <= BUDGET_BYTES {
+                break;
+            }
+            if let Some(e) = self.items.remove(&k) {
+                total = total.saturating_sub(e.bytes);
+                if let Some(Ok(img)) = e.item.get() {
+                    cx.drop_image(img, None);
+                }
+            }
+        }
+    }
+
     /// Frees images not drawn on the current page until the cache is within budget.
     fn trim(&mut self, cx: &mut App) -> bool {
+        let gen_ = self.gen_;
+        // Drop stale failed entries from earlier pages so they can retry cleanly.
+        self.items.retain(|_, e| !(e.used_gen < gen_ && e.failed_at.is_some()));
         let mut total = self.total();
         if total <= BUDGET_BYTES {
             return false;
         }
-        let gen_ = self.gen_;
         let mut old: Vec<(u64, u64, u64)> = self.items.iter().filter(|(_, e)| e.used_gen < gen_).map(|(k, e)| (e.used_gen, e.used_tick, *k)).collect();
         old.sort_unstable();
         let mut freed = false;

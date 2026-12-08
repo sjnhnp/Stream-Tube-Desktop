@@ -41,10 +41,19 @@ struct Session {
 fn session() -> &'static Mutex<Option<Arc<Session>>> {
     static S: OnceLock<Mutex<Option<Arc<Session>>>> = OnceLock::new();
     S.get_or_init(|| {
-        let s: Option<Session> = crate::store::kv_get("web_session").and_then(|s| serde_json::from_str(&s).ok());
+        let raw = crate::store::kv_get("web_session");
+        let needs_protect = cfg!(windows) && raw.as_deref().is_some_and(|s| !s.is_empty() && !s.starts_with("dpapi:"));
+        let s: Option<Session> = raw
+            .as_deref()
+            .and_then(crate::store::unprotect_secret)
+            .and_then(|s| serde_json::from_str(&s).ok());
         let s = s.filter(|s| has_login(&s.cookies)).map(|mut s| {
+            let mut dirty = needs_protect;
             if s.history_key.is_none() {
                 s.history_key = Some(rand::random());
+                dirty = true;
+            }
+            if dirty {
                 save(Some(&s));
             }
             Arc::new(s)
@@ -54,7 +63,11 @@ fn session() -> &'static Mutex<Option<Arc<Session>>> {
 }
 
 fn save(s: Option<&Session>) {
-    crate::store::kv_set("web_session", &s.map(|s| serde_json::to_string(s).unwrap_or_default()).unwrap_or_default());
+    let encoded = s
+        .and_then(|s| serde_json::to_string(s).ok())
+        .map(|plain| crate::store::protect_secret(&plain))
+        .unwrap_or_default();
+    crate::store::kv_set("web_session", &encoded);
 }
 
 fn has_login(c: &BTreeMap<String, String>) -> bool {
@@ -537,6 +550,22 @@ fn youtube_cookies(list: &[Value]) -> BTreeMap<String, String> {
     out
 }
 
+/// Deletes temporary browser sign-in profiles left behind after a crash or file lock.
+pub fn sweep_signin_profiles() {
+    let Ok(dir) = std::fs::read_dir(crate::store::data_dir()) else { return };
+    for entry in dir.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name != "signin-browser" && !name.starts_with("signin-browser-") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() && !profile_in_use(&path) {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
 /// Opens a browser window for the user to sign in to YouTube and waits until they
 /// have. Returns the account name. `cancel` stops waiting and closes the browser.
 ///
@@ -549,8 +578,8 @@ pub fn browser_sign_in(cancel: Arc<AtomicBool>, ready: Arc<AtomicBool>, confirme
     let (_, exe) = find_browser().ok_or_else(|| {
         anyhow!("No supported browser found. Install Google Chrome, Microsoft Edge, Brave or Chromium, or import a cookies.txt file instead.")
     })?;
-    // the profile folder older versions used
-    let _ = std::fs::remove_dir_all(crate::store::data_dir().join("signin-browser"));
+    // clean up any leftover profile folders from older or interrupted runs
+    sweep_signin_profiles();
     let profile = crate::store::data_dir().join(format!("signin-browser-{:016x}", rand::random::<u64>()));
     let mut dir = std::fs::DirBuilder::new();
     dir.recursive(true);
@@ -662,6 +691,16 @@ fn sign_in_window(exe: &std::path::Path, profile: &std::path::Path, cancel: &Ato
     if !detached {
         close_gracefully(&mut child);
         wait_for_profile_release(profile);
+    } else if result.is_ok() {
+        // When Edge/Chrome handed off to a background process (`detached = true`),
+        // we cannot close its window via `child`; wait briefly in case the user just
+        // closed it, and fail clearly if it still holds the profile lock.
+        wait_for_profile_release(profile);
+        if profile_in_use(profile) {
+            return Err(anyhow!(
+                "Close the sign-in browser window so Stream Tube can finish reading the session, then try again."
+            ));
+        }
     }
     // youtube.com can open without a signed-in account, so check the real cookies once the
     // browser has let go of them.

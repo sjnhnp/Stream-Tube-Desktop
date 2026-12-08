@@ -1,0 +1,738 @@
+name: Build & Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 编译发布目标：windows（仅 Win 桌面端）/ android（仅车机与手机 APK）/ both（两端并行）
+        type: choice
+        required: true
+        default: windows
+        options:
+          - windows
+          - android
+          - both
+      windows_version:
+        description: Windows 版本号，可不加 v（如 1.0.7）；留空则按上次 Windows Release 末位自动 +1
+        type: string
+        default: ""
+      android_version:
+        description: Android 版本号，可不加 v（如 1.2）；留空则按上次 Android Release 末位自动 +1
+        type: string
+        default: ""
+      run_tests:
+        description: 编译前运行单元测试（Windows cargo test / Android unit tests）
+        type: boolean
+        default: true
+      publish_release:
+        description: 编译完成后直接发布到 GitHub Release（取消勾选则仅编译测试，不发布）
+        type: boolean
+        default: true
+      prerelease:
+        description: 标记为预发布版本 (Mark release as prerelease)
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-release-${{ inputs.target }}
+  cancel-in-progress: false
+
+env:
+  # libmpv from shinchiro's mpv builds, pinned to one release and checked against
+  # its SHA-256, so a release always ships the same, known libmpv
+  MPV_URL: https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/mpv-dev-x86_64-20261111-git-bcde6b93cc.7z
+  MPV_SHA256: 273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452
+  # libmpv links against vulkan-1.dll, which PCs without a Vulkan GPU driver
+  # (e.g. Intel HD 4000) don't have; the app ships the Khronos loader, built
+  # here from a pinned tag, and loads it only when Windows has none
+  VULKAN_LOADER_TAG: v1.3.296
+
+jobs:
+  windows:
+    name: Windows (x64)
+    if: ${{ inputs.target == 'windows' || inputs.target == 'both' }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve Windows version and release tag
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_VERSION: ${{ inputs.windows_version }}
+        run: |
+          $script = @'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          raw_input = os.environ.get("INPUT_VERSION", "").strip()
+          repo = os.environ["GH_REPO"]
+
+          def read_cargo_version():
+              with open("Cargo.toml", encoding="utf-8") as f:
+                  text = f.read()
+              m = re.search(r'^version\s*=\s*"([^"]+)"', text, flags=re.MULTILINE)
+              return m.group(1) if m else "1.0.6"
+
+          def strip_prefix(s):
+              s = re.sub(r'^(?:windows-|win-|desktop-)', '', s.strip(), flags=re.IGNORECASE)
+              s = re.sub(r'^[vV]', '', s)
+              return s.strip()
+
+          def parse_ver(v):
+              v = strip_prefix(v)
+              core, pre = (v.split("-", 1) + [""])[:2]
+              nums = [int(p) if p.isdigit() else 0 for p in core.split(".")]
+              while len(nums) < 3:
+                  nums.append(0)
+              pre_low = pre.lower()
+              if not pre_low:
+                  stage = 9
+              elif pre_low.startswith("rc"):
+                  stage = 3
+              elif pre_low.startswith("beta"):
+                  stage = 2
+              elif pre_low.startswith("alpha"):
+                  stage = 1
+              else:
+                  stage = 0
+              digits = "".join(c for c in pre_low if c.isdigit())
+              pre_num = int(digits) if digits else 0
+              return (nums[0], nums[1], nums[2], stage, pre_num)
+
+          def bump_version(ver):
+              if "-" in ver:
+                  base, pre = ver.split("-", 1)
+                  m = re.match(r'^(.*?)(\d+)$', pre)
+                  if m:
+                      return f"{base}-{m.group(1)}{int(m.group(2)) + 1}"
+                  ver = base
+              parts = ver.split(".")
+              if parts and parts[-1].isdigit():
+                  parts[-1] = str(int(parts[-1]) + 1)
+                  return ".".join(parts)
+              raise ValueError(f"Cannot increment version: {ver}")
+
+          def is_windows_release(rel):
+              tag = (rel.get("tag_name") or "").strip().lower()
+              if tag.startswith(("win-v", "windows-v")):
+                  return True
+              for asset in rel.get("assets") or []:
+                  name = (asset.get("name") or "").lower()
+                  if (name.endswith(".exe") and "setup" in name) or ("windows" in name and name.endswith(".zip")):
+                      return True
+              return False
+
+          def extract_win_version(rel):
+              for asset in rel.get("assets") or []:
+                  name = (asset.get("name") or "").strip()
+                  m = re.search(r'StreamTube-(\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?)-(?:setup\.exe|windows-x64\.zip)$', name, flags=re.IGNORECASE)
+                  if m:
+                      return m.group(1)
+              ver = strip_prefix(rel.get("tag_name") or "")
+              if re.match(r'^\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?$', ver):
+                  return ver
+              return None
+
+          def fetch_releases():
+              proc = subprocess.run(
+                  ["gh", "api", f"repos/{repo}/releases?per_page=50"],
+                  capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+              )
+              if proc.returncode != 0 or not proc.stdout.strip():
+                  return []
+              data = json.loads(proc.stdout)
+              if not isinstance(data, list):
+                  return []
+              data.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+              return data
+
+          releases = fetch_releases()
+          existing_tags = {r.get("tag_name", "") for r in releases if isinstance(r, dict)}
+          win_releases = [r for r in releases if isinstance(r, dict) and not r.get("draft") and is_windows_release(r)]
+          cargo_ver = read_cargo_version()
+
+          best_win_ver = None
+          for r in win_releases:
+              v = extract_win_version(r)
+              if v and (best_win_ver is None or parse_ver(v) > parse_ver(best_win_ver)):
+                  best_win_ver = v
+
+          if raw_input:
+              version = strip_prefix(raw_input)
+              if not re.match(r'^\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?$', version):
+                  sys.exit(f"Invalid Windows version format: {raw_input}")
+              tag = f"win-v{version}"
+          else:
+              if best_win_ver is None:
+                  version = bump_version(cargo_ver)
+              elif parse_ver(cargo_ver) > parse_ver(best_win_ver):
+                  version = cargo_ver
+              else:
+                  version = bump_version(best_win_ver)
+              tag = f"win-v{version}"
+              while tag in existing_tags:
+                  version = bump_version(version)
+                  tag = f"win-v{version}"
+
+          prev_tag = ""
+          for r in win_releases:
+              t = (r.get("tag_name") or "").strip()
+              if t and t != tag:
+                  prev_tag = t
+                  break
+
+          print(f"Resolved Windows version={version}, tag={tag}, prev_tag={prev_tag} (Cargo.toml={cargo_ver}, latest_win={best_win_ver})")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"WIN_VERSION={version}\n")
+              env.write(f"WIN_RELEASE_TAG={tag}\n")
+              env.write(f"WIN_PREV_TAG={prev_tag}\n")
+          '@
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'resolve_win_version.py'
+          [System.IO.File]::WriteAllText($scriptPath, $script, [System.Text.UTF8Encoding]::new($false))
+          $env:PYTHONUTF8 = '1'
+          python $scriptPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # libmpv is loaded at runtime, so building and testing don't need it
+      - name: Build Windows release binary
+        env:
+          APP_VERSION: ${{ env.WIN_VERSION }}
+        run: cargo build --release --locked
+
+      - name: Run Windows unit tests
+        if: ${{ inputs.run_tests != false }}
+        env:
+          APP_VERSION: ${{ env.WIN_VERSION }}
+        run: cargo test --release --locked
+
+      - name: Get libmpv
+        if: ${{ inputs.publish_release != false }}
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri $env:MPV_URL -OutFile mpv.7z
+          $hash = (Get-FileHash mpv.7z -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:MPV_SHA256) { throw "libmpv archive checksum mismatch: $hash" }
+          New-Item -ItemType Directory -Force third_party/mpv | Out-Null
+          7z e -y mpv.7z libmpv-2.dll -othird_party/mpv | Out-Null
+          Get-Item third_party/mpv/libmpv-2.dll
+
+      - name: Build the Vulkan loader
+        if: ${{ inputs.publish_release != false }}
+        shell: pwsh
+        run: |
+          git clone --quiet --depth 1 --branch $env:VULKAN_LOADER_TAG https://github.com/KhronosGroup/Vulkan-Loader.git vulkan-loader
+          cmake -S vulkan-loader -B vulkan-loader/build -A x64 -D UPDATE_DEPS=ON -D BUILD_TESTS=OFF -D CMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+          cmake --build vulkan-loader/build --config Release --target vulkan
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan loader build failed" }
+          New-Item -ItemType Directory -Force third_party/vulkan | Out-Null
+          $dll = Get-ChildItem -Recurse vulkan-loader/build -Filter vulkan-1.dll | Select-Object -First 1
+          Copy-Item $dll.FullName third_party/vulkan/vulkan-1.dll
+          Copy-Item vulkan-loader/LICENSE.txt third_party/vulkan/LICENSE.txt
+
+      # libmpv must load with only the bundled loader, as on a PC without a Vulkan driver
+      - name: Check libmpv loads with the bundled Vulkan loader
+        if: ${{ inputs.publish_release != false }}
+        shell: pwsh
+        run: |
+          Add-Type -Namespace Native -Name K32 -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr LoadLibraryW(string p);'
+          $v = [Native.K32]::LoadLibraryW((Resolve-Path third_party/vulkan/vulkan-1.dll).Path)
+          if ($v -eq [IntPtr]::Zero) { throw "vulkan-1.dll did not load: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+          $m = [Native.K32]::LoadLibraryW((Resolve-Path third_party/mpv/libmpv-2.dll).Path)
+          if ($m -eq [IntPtr]::Zero) { throw "libmpv-2.dll did not load: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+          "libmpv and the Vulkan loader load"
+
+      - name: Package Windows installer, portable zip and checksums
+        if: ${{ inputs.publish_release != false }}
+        shell: pwsh
+        run: |
+          $version = $env:WIN_VERSION
+          New-Item -ItemType Directory -Force dist | Out-Null
+
+          # installer
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress | Out-Null
+          }
+          & $iscc /Q "/DAppVersion=$version" installer\streamtube.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+          # portable zip: the app and libmpv, to run without installing
+          $name = "StreamTube-$version-windows-x64"
+          New-Item -ItemType Directory -Force "dist/$name" | Out-Null
+          Copy-Item target/release/streamtube.exe, third_party/mpv/libmpv-2.dll, README.md "dist/$name/"
+          New-Item -ItemType File -Path "dist/$name/streamtube.portable" | Out-Null
+          New-Item -ItemType Directory -Force "dist/$name/vulkan" | Out-Null
+          Copy-Item third_party/vulkan/vulkan-1.dll, third_party/vulkan/LICENSE.txt "dist/$name/vulkan/"
+          Copy-Item LICENSE "dist/$name/LICENSE.txt"
+          Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip"
+          Remove-Item -Recurse "dist/$name"
+
+          # SHA256SUMS.txt
+          $sums = Get-ChildItem -Path dist -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          }
+          $sumsPath = Join-Path (Resolve-Path dist) 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllText($sumsPath, ($sums -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+          Get-ChildItem dist
+          Get-Content $sumsPath
+
+      - name: Generate Windows release notes
+        if: ${{ inputs.publish_release != false }}
+        shell: pwsh
+        env:
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $script = @'
+          import os
+          import subprocess
+
+          version = os.environ["WIN_VERSION"]
+          tag = os.environ["WIN_RELEASE_TAG"]
+          prev_tag = os.environ.get("WIN_PREV_TAG", "").strip()
+          repo = os.environ["GH_REPO"]
+
+          def git(*args):
+              return subprocess.run(
+                  ["git", "-c", "i18n.logOutputEncoding=utf-8", *args],
+                  capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+              )
+
+          rev_range = None
+          if prev_tag and git("rev-parse", "--verify", f"refs/tags/{prev_tag}").returncode == 0:
+              rev_range = f"{prev_tag}..HEAD"
+
+          if rev_range:
+              log = git("log", rev_range, "--no-merges", "--pretty=format:%h%x1f%s%x1f%b%x1e").stdout
+              heading = f"### 更新内容（自 `{prev_tag}` 以来）"
+          else:
+              log = git("log", "-n", "15", "--no-merges", "--pretty=format:%h%x1f%s%x1f%b%x1e").stdout
+              heading = "### 最近更新内容"
+
+          lines = [
+              f"## Stream Tube for Windows {version}",
+              "",
+              f"- **安装版**：下载 **`StreamTube-{version}-setup.exe`** 安装（支持应用内自动无缝更新）。",
+              f"- **便携版**：下载 **`StreamTube-{version}-windows-x64.zip`** 解压即用（内置 `libmpv` 与 Vulkan loader，同样支持应用内无缝更新）。",
+              "",
+              heading,
+              "",
+          ]
+
+          entries = [e.strip() for e in log.split("\x1e") if e.strip()]
+          if not entries:
+              lines.append("- 基于相同代码提交重新构建，无新增代码变更。")
+          else:
+              for entry in entries:
+                  parts = entry.split("\x1f")
+                  short_sha = parts[0].strip()
+                  subject = parts[1].strip() if len(parts) > 1 else ""
+                  body = parts[2].strip() if len(parts) > 2 else ""
+                  lines.append(f"- **{subject}** (`{short_sha}`)")
+                  if body:
+                      for b_line in body.splitlines():
+                          b_line = b_line.strip()
+                          if not b_line:
+                              continue
+                          if b_line.startswith(("- ", "* ")):
+                              lines.append(f"  {b_line}")
+                          else:
+                              lines.append(f"  - {b_line}")
+
+          if prev_tag:
+              lines.extend([
+                  "",
+                  f"**完整提交对比**: https://github.com/{repo}/compare/{prev_tag}...{tag}",
+              ])
+
+          notes_path = os.path.join(os.environ["RUNNER_TEMP"], "win-release-notes.md")
+          with open(notes_path, "w", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          '@
+          $scriptPath = Join-Path $env:RUNNER_TEMP 'gen_win_notes.py'
+          [System.IO.File]::WriteAllText($scriptPath, $script, [System.Text.UTF8Encoding]::new($false))
+          $env:PYTHONUTF8 = '1'
+          python $scriptPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish Windows directly to GitHub Release
+        if: ${{ inputs.publish_release != false }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          $tag = $env:WIN_RELEASE_TAG
+          $title = "Stream Tube for Windows $env:WIN_VERSION"
+          $notes = Join-Path $env:RUNNER_TEMP 'win-release-notes.md'
+          $files = @(Get-ChildItem -Path dist -File | Sort-Object Name | ForEach-Object { $_.FullName })
+
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($exists) {
+            gh release upload $tag @files --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --title $title --notes-file $notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            $argsList = @('--title', $title, '--notes-file', $notes, '--target', $env:GITHUB_SHA)
+            if ($env:PRERELEASE -eq 'true') {
+              $argsList += '--prerelease'
+            }
+            gh release create $tag @files @argsList
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $sums = Get-Content -Path (Join-Path dist 'SHA256SUMS.txt') -Raw
+          $summary = @(
+            "### Windows Release ``$tag`` 已发布"
+            ""
+            "- 版本号：``$env:WIN_VERSION``"
+            "- 页面：https://github.com/$env:GH_REPO/releases/tag/$tag"
+            ""
+            '```'
+            $sums.TrimEnd()
+            '```'
+          ) -join "`n"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary -Encoding UTF8
+
+  android:
+    name: Android (APK)
+    if: ${{ inputs.target == 'android' || inputs.target == 'both' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools platforms;android-36 build-tools;36.0.0
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Android unit tests
+        if: ${{ inputs.run_tests != false }}
+        timeout-minutes: 8
+        working-directory: Android/StreamTube-Android
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest --tests "com.streamtube.app.AppUpdaterTest" --tests "com.streamtube.app.LibraryDbTest" --tests "com.streamtube.app.LogicTest" --tests "com.streamtube.app.NewFeaturesTest" --tests "com.streamtube.app.AccountSyncTest" --tests "com.streamtube.app.LiveChatTest" --tests "com.streamtube.app.EndScreenTest" --tests "com.streamtube.app.LocaleParseTest" --tests "com.streamtube.app.RotationExitTest" --no-daemon --console=plain
+
+      - name: Resolve Android version and release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_VERSION: ${{ inputs.android_version }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          raw_input = os.environ.get("INPUT_VERSION", "").strip()
+          repo = os.environ["GH_REPO"]
+          run_number = int(os.environ.get("RUN_NUMBER", "1"))
+
+          def read_gradle_version():
+              with open("Android/StreamTube-Android/app/build.gradle.kts", encoding="utf-8") as f:
+                  text = f.read()
+              m = re.search(r'versionName\b[^\n]*(?:\?:|=)\s*"([^"]+)"', text)
+              return m.group(1) if m else "1.0"
+
+          def strip_prefix(s):
+              s = re.sub(r'^android-', '', s.strip(), flags=re.IGNORECASE)
+              s = re.sub(r'^[vV]', '', s)
+              return s.strip()
+
+          def parse_ver(v):
+              v = strip_prefix(v)
+              core, pre = (v.split("-", 1) + [""])[:2]
+              nums = [int(p) if p.isdigit() else 0 for p in core.split(".")]
+              while len(nums) < 3:
+                  nums.append(0)
+              pre_low = pre.lower()
+              if not pre_low:
+                  stage = 9
+              elif pre_low.startswith("rc"):
+                  stage = 3
+              elif pre_low.startswith("beta"):
+                  stage = 2
+              elif pre_low.startswith("alpha"):
+                  stage = 1
+              else:
+                  stage = 0
+              digits = "".join(c for c in pre_low if c.isdigit())
+              pre_num = int(digits) if digits else 0
+              return (nums[0], nums[1], nums[2], stage, pre_num)
+
+          def bump_version(ver):
+              if "-" in ver:
+                  base, pre = ver.split("-", 1)
+                  m = re.match(r'^(.*?)(\d+)$', pre)
+                  if m:
+                      return f"{base}-{m.group(1)}{int(m.group(2)) + 1}"
+                  ver = base
+              parts = ver.split(".")
+              if parts and parts[-1].isdigit():
+                  parts[-1] = str(int(parts[-1]) + 1)
+                  return ".".join(parts)
+              raise ValueError(f"Cannot increment version: {ver}")
+
+          def is_android_release(rel):
+              tag = (rel.get("tag_name") or "").strip().lower()
+              if tag.startswith("android-v"):
+                  return True
+              for asset in rel.get("assets") or []:
+                  name = (asset.get("name") or "").lower()
+                  if name.endswith(".apk"):
+                      return True
+              return False
+
+          def extract_android_version(rel):
+              for asset in rel.get("assets") or []:
+                  name = (asset.get("name") or "").strip()
+                  if name.lower().endswith(".apk"):
+                      m = re.search(r'(\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?)', name[:-4])
+                      if m:
+                          return m.group(1)
+              ver = strip_prefix(rel.get("tag_name") or "")
+              if re.match(r'^\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?$', ver):
+                  return ver
+              return None
+
+          def fetch_releases():
+              proc = subprocess.run(
+                  ["gh", "api", f"repos/{repo}/releases?per_page=50"],
+                  capture_output=True, text=True, check=False,
+              )
+              if proc.returncode != 0 or not proc.stdout.strip():
+                  return []
+              data = json.loads(proc.stdout)
+              if not isinstance(data, list):
+                  return []
+              data.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+              return data
+
+          releases = fetch_releases()
+          existing_tags = {r.get("tag_name", "") for r in releases if isinstance(r, dict)}
+          android_releases = [r for r in releases if isinstance(r, dict) and not r.get("draft") and is_android_release(r)]
+
+          best_ver = None
+          for r in android_releases:
+              v = extract_android_version(r)
+              if v and (best_ver is None or parse_ver(v) > parse_ver(best_ver)):
+                  best_ver = v
+
+          if raw_input:
+              version = strip_prefix(raw_input)
+              if not re.match(r'^\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?$', version):
+                  sys.exit(f"Invalid Android version format: {raw_input}")
+              tag = f"android-v{version}"
+          else:
+              if best_ver is None:
+                  version = read_gradle_version()
+              else:
+                  version = bump_version(best_ver)
+              tag = f"android-v{version}"
+              while tag in existing_tags:
+                  version = bump_version(version)
+                  tag = f"android-v{version}"
+
+          prev_tag = ""
+          for r in android_releases:
+              t = (r.get("tag_name") or "").strip()
+              if t and t != tag:
+                  prev_tag = t
+                  break
+
+          version_code = 100 + run_number
+          print(f"Resolved Android version={version}, versionCode={version_code}, tag={tag}, prev_tag={prev_tag}")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"APP_VERSION_NAME={version}\n")
+              env.write(f"APP_VERSION_CODE={version_code}\n")
+              env.write(f"RELEASE_TAG={tag}\n")
+              env.write(f"PREV_RELEASE_TAG={prev_tag}\n")
+          PY
+
+      - name: Prepare release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          keystore_path="${{ runner.temp }}/release.jks"
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$keystore_path"
+            echo "ANDROID_KEYSTORE_PATH=$keystore_path" >> "$GITHUB_ENV"
+            echo "ANDROID_STORE_PASSWORD=$SECRET_STORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=$SECRET_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=$SECRET_KEY_PASSWORD" >> "$GITHUB_ENV"
+          else
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secret is not set; generating a temporary keystore so the APK is installable. Configure signing secrets to keep signatures consistent across updates."
+            keytool -genkeypair -v \
+              -keystore "$keystore_path" \
+              -storepass "streamtube-ci" \
+              -alias "streamtube" \
+              -keypass "streamtube-ci" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=StreamTube,O=StreamTube,C=US"
+            echo "ANDROID_KEYSTORE_PATH=$keystore_path" >> "$GITHUB_ENV"
+            echo "ANDROID_STORE_PASSWORD=streamtube-ci" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=streamtube" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=streamtube-ci" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build signed release APK
+        working-directory: Android/StreamTube-Android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+          mkdir -p ../../dist
+          apk=$(find app/build/outputs/apk/release -name "*.apk" | head -n1)
+          cp "$apk" "../../dist/StreamTube-Android-${APP_VERSION_NAME}.apk"
+          ls -lh "../../dist/"
+
+      - name: Verify APK signature
+        run: |
+          apksigner=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n1)
+          "$apksigner" verify --verbose dist/StreamTube-Android-*.apk
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate Android release notes
+        if: ${{ inputs.publish_release != false }}
+        env:
+          GH_REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+
+          version = os.environ["APP_VERSION_NAME"]
+          tag = os.environ["RELEASE_TAG"]
+          prev_tag = os.environ.get("PREV_RELEASE_TAG", "").strip()
+          repo = os.environ["GH_REPO"]
+
+          def git(*args):
+              return subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+
+          rev_range = None
+          if prev_tag and git("rev-parse", "--verify", f"refs/tags/{prev_tag}").returncode == 0:
+              rev_range = f"{prev_tag}..HEAD"
+
+          if rev_range:
+              log = git("log", rev_range, "--no-merges", "--pretty=format:%h%x1f%s%x1f%b%x1e").stdout
+              heading = f"### 更新内容（自 `{prev_tag}` 以来）"
+          else:
+              log = git("log", "-n", "15", "--no-merges", "--pretty=format:%h%x1f%s%x1f%b%x1e").stdout
+              heading = "### 最近更新内容"
+
+          lines = [
+              f"## Stream Tube for Android {version}",
+              "",
+              f"下载下方 **`StreamTube-Android-{version}.apk`** 安装（支持 Android 8.0+ / 32 位与 64 位通用）。",
+              "",
+              heading,
+              "",
+          ]
+
+          entries = [e.strip() for e in log.split("\x1e") if e.strip()]
+          if not entries:
+              lines.append("- 基于相同代码提交重新构建，无新增代码变更。")
+          else:
+              for entry in entries:
+                  parts = entry.split("\x1f")
+                  short_sha = parts[0].strip()
+                  subject = parts[1].strip() if len(parts) > 1 else ""
+                  body = parts[2].strip() if len(parts) > 2 else ""
+                  lines.append(f"- **{subject}** (`{short_sha}`)")
+                  if body:
+                      for b_line in body.splitlines():
+                          b_line = b_line.strip()
+                          if not b_line:
+                              continue
+                          if b_line.startswith(("- ", "* ")):
+                              lines.append(f"  {b_line}")
+                          else:
+                              lines.append(f"  - {b_line}")
+
+          if prev_tag:
+              lines.extend([
+                  "",
+                  f"**完整提交对比**: https://github.com/{repo}/compare/{prev_tag}...{tag}",
+              ])
+
+          notes_path = os.path.join(os.environ["RUNNER_TEMP"], "android-release-notes.md")
+          with open(notes_path, "w", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          PY
+
+      - name: Publish Android directly to GitHub Release
+        if: ${{ inputs.publish_release != false }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          notes="${{ runner.temp }}/android-release-notes.md"
+          args=(--title "Stream Tube for Android $APP_VERSION_NAME" --notes-file "$notes" --target "${{ github.sha }}")
+          if [ "$PRERELEASE" = "true" ]; then
+            args+=(--prerelease)
+          fi
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+            gh release edit "$RELEASE_TAG" --title "Stream Tube for Android $APP_VERSION_NAME" --notes-file "$notes"
+          else
+            gh release create "$RELEASE_TAG" dist/* "${args[@]}"
+          fi
+
+          {
+            echo "### Android Release \`$RELEASE_TAG\` 已发布"
+            echo
+            echo "- 版本号：\`$APP_VERSION_NAME\` (versionCode \`$APP_VERSION_CODE\`)"
+            echo "- 页面：https://github.com/$GH_REPO/releases/tag/$RELEASE_TAG"
+            echo
+            echo '```'
+            cat dist/SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -70,6 +70,15 @@ pub fn family_of_url(url: &str) -> Option<IpFamily> {
     }
 }
 
+/// Validates a user-entered proxy URL (empty means direct connection).
+pub fn validate_proxy(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    ureq::Proxy::new(trimmed).map(|_| ()).map_err(|e| e.to_string())
+}
+
 impl NetworkAgent {
     pub(crate) const fn new() -> Self {
         Self(Mutex::new(Vec::new()))
@@ -96,9 +105,16 @@ impl NetworkAgent {
             return current.agent.clone();
         }
         let mut builder = configure(ureq::Agent::config_builder()).ip_family(family);
-        if !settings.proxy.trim().is_empty() {
-            if let Ok(proxy) = ureq::Proxy::new(&settings.proxy) {
-                builder = builder.proxy(Some(proxy));
+        let proxy_str = settings.proxy.trim();
+        if !proxy_str.is_empty() {
+            match ureq::Proxy::new(proxy_str) {
+                Ok(proxy) => builder = builder.proxy(Some(proxy)),
+                Err(e) => {
+                    eprintln!("[http] invalid proxy {proxy_str:?} ({e}); failing closed instead of connecting directly");
+                    if let Ok(sink) = ureq::Proxy::new("http://127.0.0.1:1") {
+                        builder = builder.proxy(Some(sink));
+                    }
+                }
             }
         }
         let agent = builder.build().new_agent();
@@ -222,6 +238,21 @@ mod tests {
         assert_eq!(status, 302);
         server.join().unwrap();
         assert_eq!(destination.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn validates_proxy_and_fails_closed_on_invalid_proxy() {
+        assert!(super::validate_proxy("").is_ok());
+        assert!(super::validate_proxy("socks5://127.0.0.1:9050").is_ok());
+        assert!(super::validate_proxy("not a valid proxy://").is_err());
+
+        let cache = NetworkAgent::new();
+        let settings = Settings {
+            proxy: "://bad-proxy".into(),
+            ..Settings::default()
+        };
+        let agent = cache.get(&settings, |b| b);
+        assert!(agent.config().proxy().is_some(), "invalid proxy must fail closed rather than connect directly");
     }
 }
 

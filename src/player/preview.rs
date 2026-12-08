@@ -3,7 +3,7 @@
 //!
 //! The preview is drawn by the app above the page (see `slot::SlotFollower`), so
 //! its frames never re-render the page the thumbnail belongs to.
-use super::mpv::{Mpv, MpvEvent};
+use super::mpv::{Mpv, MpvEvent, PropValue};
 use crate::api::streams;
 use crate::store;
 use gpui_kit::*;
@@ -229,10 +229,14 @@ impl Preview {
             while let Some(ev) = rx.next().await {
                 let mut frame = false;
                 let mut started = false;
+                let mut pos: Option<f64> = None;
+                let mut dur: Option<f64> = None;
                 for e in std::iter::once(ev).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
                     match e {
                         MpvEvent::Frame => frame = true,
                         MpvEvent::PlaybackRestart => started = true,
+                        MpvEvent::Prop("time-pos", PropValue::Double(t)) => pos = Some(t),
+                        MpvEvent::Prop("duration", PropValue::Double(d)) => dur = Some(d),
                         MpvEvent::Shutdown => return,
                         _ => {}
                     }
@@ -240,6 +244,14 @@ impl Preview {
                 let ok = this.update(cx, |p, cx| {
                     if started {
                         p.ready = p.id.is_some();
+                    }
+                    if p.ready {
+                        if let Some(t) = pos {
+                            p.pos = t;
+                        }
+                        if let Some(d) = dur {
+                            p.dur = d;
+                        }
                     }
                     if frame {
                         p.on_frame(cx);
@@ -255,10 +267,8 @@ impl Preview {
     }
 
     fn start(&mut self, info: &crate::api::types::StreamInfo, cx: &mut Context<Self>) {
-        let src = if info.hls_only {
+        let src = if info.hls_only || info.is_live || (info.video.is_empty() && info.muxed.is_empty()) {
             info.hls_url.as_deref().map(|u| crate::player::proxy::local_hls(u, 360, None))
-        } else if info.is_live || (info.video.is_empty() && info.muxed.is_empty()) {
-            info.hls_url.clone()
         } else {
             let codec = store::settings_snapshot().codec_pref.clone();
             let (v, _) = streams::pick_formats(info, 360, &codec, None);
@@ -280,15 +290,15 @@ impl Preview {
     }
 
     fn on_frame(&mut self, cx: &mut Context<Self>) {
-        let Some(m) = &self.mpv else { return };
+        let Some(m) = self.mpv.clone() else { return };
         let Some(f) = m.take_frame() else { return };
         if !self.ready {
             // a late frame of the previous video
+            m.recycle_frame(f.data);
             return;
         }
-        self.pos = m.get_f64("time-pos").unwrap_or(self.pos);
-        self.dur = m.get_f64("duration").unwrap_or(self.dur);
         if self.id.is_none() {
+            m.recycle_frame(f.data);
             return;
         }
         let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.data) else { return };
@@ -299,7 +309,10 @@ impl Preview {
         }
         while self.old.len() > 1 {
             let o = self.old.remove(0);
-            cx.drop_image(o, None);
+            cx.drop_image(o.clone(), None);
+            if let Some(bytes) = Arc::try_unwrap(o).ok().and_then(|img| img.into_raw_bytes()) {
+                m.recycle_frame(bytes);
+            }
         }
         if first {
             cx.emit(PreviewEvent::Changed);

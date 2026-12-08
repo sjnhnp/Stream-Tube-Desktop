@@ -9,6 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const FIRST_CHUNK: u64 = 1 << 20; // small first chunk: fast start and seeks
 const CHUNK: u64 = 8 << 20;
@@ -52,6 +53,9 @@ struct Proxy {
     next: Mutex<u64>,
 }
 
+const MAX_ACTIVE_CONNS: usize = 64;
+static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
+
 fn proxy() -> Option<&'static Proxy> {
     static P: OnceLock<Option<Proxy>> = OnceLock::new();
     P.get_or_init(|| {
@@ -60,10 +64,27 @@ fn proxy() -> Option<&'static Proxy> {
         std::thread::Builder::new()
             .name("stream-proxy".into())
             .spawn(move || {
-                for conn in listener.incoming().flatten() {
-                    std::thread::spawn(move || {
-                        let _ = serve(conn);
-                    });
+                for mut conn in listener.incoming().flatten() {
+                    if ACTIVE_CONNS.load(Ordering::Relaxed) >= MAX_ACTIVE_CONNS {
+                        let _ = conn.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        continue;
+                    }
+                    ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
+                    let started = std::thread::Builder::new()
+                        .name("stream-proxy-conn".into())
+                        .spawn(move || {
+                            struct ConnGuard;
+                            impl Drop for ConnGuard {
+                                fn drop(&mut self) {
+                                    ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+                                }
+                            }
+                            let _guard = ConnGuard;
+                            let _ = serve(conn);
+                        });
+                    if started.is_err() {
+                        ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+                    }
                 }
             })
             .ok()?;
@@ -406,6 +427,12 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
         }
     }
     let Some(text) = text else {
+        // Never redirect mpv directly to YouTube when the user configured a proxy
+        // (mpv cannot use SOCKS5 proxies, so a 302 redirect would leak the real IP).
+        if crate::store::proxy_setting().is_some() {
+            conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+            return conn.flush();
+        }
         // A DPI-shaped link can delay the TLS handshake past every retry. Let
         // mpv's libcurl try the same playlist directly: its TLS fingerprint
         // differs and it can succeed where our agent keeps timing out.
@@ -427,35 +454,41 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
 fn serve_pass(conn: &mut TcpStream, url: &str, range: Option<(u64, Option<u64>)>, head_only: bool) -> std::io::Result<()> {
     if matches!(range, None | Some((0, None))) && !head_only {
         if let Some((body, mime)) = take_opening(url) {
-            write!(conn, "HTTP/1.1 200 OK
-Content-Type: {mime}
-Content-Length: {}
-Connection: close
-
-", body.len())?;
+            write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )?;
             conn.write_all(&body)?;
             return conn.flush();
         }
     }
     if let Some(media) = super::shorts_preload::cached(url) {
         let total = media.total;
-        let (start, end) = range.unwrap_or((0, None));
-        let end = end.unwrap_or(total - 1).min(total - 1);
-        if start <= end && end < media.bytes.len() as u64 {
-            if range.is_some() {
-                write!(conn, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\n")?;
-            } else {
-                conn.write_all(b"HTTP/1.1 200 OK\r\n")?;
+        if total > 0 {
+            let (start, end) = range.unwrap_or((0, None));
+            let end = end.unwrap_or(total.saturating_sub(1)).min(total.saturating_sub(1));
+            if start <= end && end < media.bytes.len() as u64 {
+                if range.is_some() {
+                    write!(conn, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\n")?;
+                } else {
+                    conn.write_all(b"HTTP/1.1 200 OK\r\n")?;
+                }
+                write!(conn, "Content-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", media.mime, end - start + 1)?;
+                if !head_only {
+                    conn.write_all(&media.bytes[start as usize..=end as usize])?;
+                    media.record_served(end - start + 1);
+                }
+                return conn.flush();
             }
-            write!(conn, "Content-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", media.mime, end - start + 1)?;
-            if !head_only {
-                conn.write_all(&media.bytes[start as usize..=end as usize])?;
-                media.record_served(end - start + 1);
-            }
-            return conn.flush();
         }
     }
     let Some(r) = open_pass(url, range) else {
+        // Never bypass the user's configured proxy by redirecting mpv directly.
+        if crate::store::proxy_setting().is_some() {
+            conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+            return conn.flush();
+        }
         // Same fallback as for playlists: redirect the segment to mpv's
         // libcurl instead of returning 502 when our agent cannot reach the CDN.
         write!(conn, "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
@@ -599,7 +632,8 @@ fn fetch_range(url: &str, start: u64, end: u64) -> Result<ureq::http::Response<u
 
 fn serve(mut conn: TcpStream) -> std::io::Result<()> {
     conn.set_nodelay(true).ok();
-    let mut reader = BufReader::new(conn.try_clone()?);
+    conn.set_read_timeout(Some(std::time::Duration::from_secs(10))).ok();
+    let mut reader = BufReader::new(conn.try_clone()?.take(64 * 1024));
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
     let mut range: Option<(u64, Option<u64>)> = None;
@@ -806,35 +840,60 @@ enum Slot {
 struct Opening {
     /// bumps with every new video so late downloads of the previous one are dropped
     generation: u64,
+    updated: Option<std::time::Instant>,
     slots: HashMap<String, Slot>,
     bytes: usize,
 }
 
 static OPENING: Mutex<Option<Opening>> = Mutex::new(None);
 static OPENING_READY: parking_lot::Condvar = parking_lot::Condvar::new();
+static OPENING_GC: OnceLock<()> = OnceLock::new();
 const OPENING_SEGMENTS: usize = 3;
 const OPENING_LIMIT: usize = 32 << 20;
 
+fn ensure_opening_gc() {
+    OPENING_GC.get_or_init(|| {
+        let _ = std::thread::Builder::new().name("proxy-opening-gc".into()).spawn(|| {
+            let mut o = OPENING.lock();
+            loop {
+                let wait = o
+                    .as_ref()
+                    .filter(|s| s.bytes > 0)
+                    .and_then(|s| s.updated)
+                    .map(|at| std::time::Duration::from_secs(60).saturating_sub(at.elapsed()));
+                match wait {
+                    Some(d) if d.is_zero() => {
+                        if let Some(s) = o.as_mut() {
+                            s.slots.retain(|_, slot| matches!(slot, Slot::Pending));
+                            s.bytes = 0;
+                            s.updated = None;
+                        }
+                    }
+                    Some(d) => {
+                        OPENING_READY.wait_for(&mut o, d);
+                    }
+                    None => {
+                        OPENING_READY.wait(&mut o);
+                    }
+                }
+            }
+        });
+    });
+}
+
 /// Starts fetching what mpv will ask for first when it opens `master_url`.
 pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<&str>, prefer_avc: bool, start: f64) {
+    ensure_opening_gc();
     let generation = {
         let mut o = OPENING.lock();
         let o = o.get_or_insert_with(Opening::default);
         o.generation += 1;
+        o.updated = Some(std::time::Instant::now());
         o.slots.clear();
         o.bytes = 0;
         o.generation
     };
     OPENING_READY.notify_all();
-    // copies mpv never asked for (it seeked away, or the video was left) don't stay in memory
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(60));
-        let mut o = OPENING.lock();
-        if let Some(o) = o.as_mut().filter(|o| o.generation == generation) {
-            o.slots.retain(|_, slot| matches!(slot, Slot::Pending));
-            o.bytes = 0;
-        }
-    });
     let master_url = master_url.to_owned();
     let audio = audio.map(str::to_owned);
     std::thread::spawn(move || {
@@ -933,6 +992,7 @@ fn finish(generation: u64, url: &str, body: Option<Body>) {
         let slot = match body {
             Some(b) if o.bytes + b.0.len() <= OPENING_LIMIT => {
                 o.bytes += b.0.len();
+                o.updated = Some(std::time::Instant::now());
                 Slot::Ready(b)
             }
             _ => Slot::Failed,

@@ -196,19 +196,24 @@ pub(crate) fn start_with_track(video: VideoItem, format: Option<String>, track: 
                 f(j);
             }
         };
-        // at most 3 downloads at a time; the rest wait their turn
+        // at most 3 downloads at a time; check and transition atomically under the lock
         loop {
             if cancel.load(Ordering::SeqCst) {
                 update(&|j| j.status = JobStatus::Cancelled);
                 return;
             }
-            let running = jobs2.lock().iter().filter(|j| j.status == JobStatus::Running).count();
-            if running < 3 {
-                break;
+            {
+                let mut list = jobs2.lock();
+                let running = list.iter().filter(|j| j.status == JobStatus::Running).count();
+                if running < 3 {
+                    if let Some(j) = list.iter_mut().find(|j| j.id == jid) {
+                        j.status = JobStatus::Running;
+                    }
+                    break;
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(400));
         }
-        update(&|j| j.status = JobStatus::Running);
         let res = run_job(&job, track.as_ref(), &cancel, &|p, detail| {
             update(&|j| {
                 j.progress = p;
@@ -263,14 +268,32 @@ fn ensure_ticking(cx: &mut App) {
     .detach();
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim();
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
 fn sanitize(s: &str) -> String {
-    s.chars()
+    let cleaned: String = s
+        .chars()
         .map(|c| if "\\/:*?\"<>|".contains(c) || c.is_control() { '_' } else { c })
         .collect::<String>()
         .trim()
         .chars()
         .take(150)
-        .collect()
+        .collect::<String>()
+        .trim_end_matches(['.', ' '])
+        .to_string();
+    if is_windows_reserved_name(&cleaned) {
+        format!("_{cleaned}")
+    } else {
+        cleaned
+    }
 }
 
 /// The user's file name template filled in for a video, or None for the default name.
@@ -386,6 +409,26 @@ pub fn retry_with_ios(err: &str) -> bool {
     !e.contains("cancelled") && (e.contains("not available") || e.contains("unavailable") || e.contains("requested format") || e.contains("reloaded"))
 }
 
+fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        hide_window(&mut c);
+        let _ = c.status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
 /// `name`: the file name without extension, when the URL isn't a YouTube page
 /// (yt-dlp would otherwise name the file after the manifest).
 #[allow(clippy::too_many_arguments)]
@@ -434,38 +477,63 @@ fn ytdlp_run(bin: &str, dir: &std::path::Path, url: &str, fmt: &str, s: &store::
         let stdout = child.stdout.take().unwrap();
         // drain stderr on its own thread so a chatty yt-dlp can't block on a full pipe
         let stderr = child.stderr.take().unwrap();
-        let err_reader = std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut BufReader::new(stderr), &mut b);
-            String::from_utf8_lossy(&b).into_owned()
-        });
-        let mut final_path = String::new();
-        // video and audio arrive one after the other: weight them 90 / 10
-        let (mut phase, mut last_pct) = (0u32, 0.0f32);
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if cancel.load(Ordering::SeqCst) {
-                let _ = child.kill();
-                anyhow::bail!("cancelled");
-            }
-            if let Some(rest) = line.strip_prefix("[dl]") {
-                let mut parts = rest.trim().split('|');
-                let pct = parts.next().and_then(|p| p.trim().trim_end_matches('%').parse::<f32>().ok()).unwrap_or(0.0);
-                let speed = parts.next().unwrap_or("").trim();
-                let eta = parts.next().unwrap_or("").trim();
-                if pct + 20.0 < last_pct {
-                    phase += 1;
+        let pid = child.id();
+        let done = AtomicBool::new(false);
+        let (final_path, status, err) = std::thread::scope(|scope| -> anyhow::Result<(String, std::process::ExitStatus, String)> {
+            // Watch for cancellation even while yt-dlp is silent (info fetch or ffmpeg merge)
+            // and kill the entire process tree so ffmpeg.exe isn't orphaned on Windows.
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::SeqCst) {
+                        kill_process_tree(pid);
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(150));
                 }
-                last_pct = pct;
-                let overall = if phase == 0 { pct / 100.0 * 0.9 } else { 0.9 + pct / 100.0 * 0.1 };
-                let what = if phase == 0 { "" } else { translate("Audio, ") };
-                let detail = if pct >= 100.0 { translate("Finishing…").to_string() } else { tf!("{0}{1}%, {2}, {3} left", what, format_args!("{:.0}", pct), speed, eta) };
-                progress(overall.min(0.99), &detail);
-            } else if !line.starts_with('[') && !line.trim().is_empty() {
-                final_path = line.trim().to_string();
+            });
+            let err_reader = scope.spawn(|| {
+                let mut b = Vec::new();
+                let _ = std::io::Read::read_to_end(&mut BufReader::new(stderr), &mut b);
+                String::from_utf8_lossy(&b).into_owned()
+            });
+            let mut final_path = String::new();
+            // video and audio arrive one after the other: weight them 90 / 10
+            let (mut phase, mut last_pct) = (0u32, 0.0f32);
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if cancel.load(Ordering::SeqCst) {
+                    kill_process_tree(pid);
+                    let _ = child.kill();
+                    break;
+                }
+                if let Some(rest) = line.strip_prefix("[dl]") {
+                    let mut parts = rest.trim().split('|');
+                    let pct = parts.next().and_then(|p| p.trim().trim_end_matches('%').parse::<f32>().ok()).unwrap_or(0.0);
+                    let speed = parts.next().unwrap_or("").trim();
+                    let eta = parts.next().unwrap_or("").trim();
+                    if pct + 20.0 < last_pct {
+                        phase += 1;
+                    }
+                    last_pct = pct;
+                    let overall = if phase == 0 { pct / 100.0 * 0.9 } else { 0.9 + pct / 100.0 * 0.1 };
+                    let what = if phase == 0 { "" } else { translate("Audio, ") };
+                    let detail = if pct >= 100.0 { translate("Finishing…").to_string() } else { tf!("{0}{1}%, {2}, {3} left", what, format_args!("{:.0}", pct), speed, eta) };
+                    progress(overall.min(0.99), &detail);
+                } else if !line.starts_with('[') && !line.trim().is_empty() {
+                    final_path = line.trim().to_string();
+                }
             }
+            done.store(true, Ordering::Relaxed);
+            if cancel.load(Ordering::SeqCst) {
+                kill_process_tree(pid);
+                let _ = child.kill();
+            }
+            let status = child.wait()?;
+            let err = err_reader.join().unwrap_or_default();
+            Ok((final_path, status, err))
+        })?;
+        if cancel.load(Ordering::SeqCst) {
+            anyhow::bail!("cancelled");
         }
-        let status = child.wait()?;
-        let err = err_reader.join().unwrap_or_default();
         if !status.success() {
             let last = err.lines().rev().find(|l| l.contains("ERROR")).or(err.lines().last()).unwrap_or("yt-dlp failed").to_string();
             if last.contains("confirm you") && last.contains("bot") {
@@ -489,12 +557,18 @@ fn native_download(job: &Job, dir: &std::path::Path, name: Option<&str>, cancel:
     };
     let stem = name.map(str::to_string).unwrap_or_else(|| format!("{} [{}]", sanitize(&info.title), job.video.id));
     let path = dir.join(format!("{stem}.{ext}"));
-    let mut f = std::fs::File::create(&path)?;
-    crate::api::http::download_to(&fmt.url, &mut f, |done, total| {
-        let p = total.map(|t| done as f32 / t as f32).unwrap_or(0.0);
-        progress(p, &format!("{:.1} MB", done as f64 / 1e6));
-        !cancel.load(Ordering::SeqCst)
-    })?;
+    let res = (|| -> anyhow::Result<()> {
+        let mut f = std::fs::File::create(&path)?;
+        crate::api::http::download_to(&fmt.url, &mut f, |done, total| {
+            let p = total.map(|t| done as f32 / t as f32).unwrap_or(0.0);
+            progress(p, &format!("{:.1} MB", done as f64 / 1e6));
+            !cancel.load(Ordering::SeqCst)
+        })
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -568,7 +642,7 @@ fn launch_external(id: &str, time: f64, custom: &str) -> anyhow::Result<String> 
         match (v, a) {
             (Some(v), a) => (local(v), a.map(local)),
             (None, Some(a)) => (local(a), None),
-            _ => (info.muxed.last().map(local).ok_or_else(|| anyhow::anyhow!("no stream for this video"))?, None),
+            _ => (info.muxed.iter().max_by_key(|m| m.height).map(local).ok_or_else(|| anyhow::anyhow!("no stream for this video"))?, None),
         }
     };
     // at the very end there's nothing left to play: start from the top
@@ -612,7 +686,7 @@ fn launch_external(id: &str, time: f64, custom: &str) -> anyhow::Result<String> 
         cmd.arg(format!("--force-media-title={title}")).arg(&video);
     } else {
         // any other player: one stream with sound
-        let one = match (&audio, info.muxed.last()) {
+        let one = match (&audio, info.muxed.iter().max_by_key(|m| m.height)) {
             (Some(_), Some(m)) => local(m),
             _ => video.clone(),
         };
@@ -629,7 +703,7 @@ fn open_with_default(info: &crate::api::types::StreamInfo, start: Option<u64>) -
     let url = if info.is_live || info.hls_only {
         info.hls_url.as_deref().map(|u| crate::player::proxy::local_hls(u, s.default_quality, None))
     } else {
-        info.muxed.last().map(|m| crate::player::proxy::local_url(&m.url, m.content_length, &m.mime))
+        info.muxed.iter().max_by_key(|m| m.height).map(|m| crate::player::proxy::local_url(&m.url, m.content_length, &m.mime))
     }
     .ok_or_else(|| anyhow::anyhow!("this video has no stream a default player can open. Install VLC or mpv"))?;
     let mut m3u = format!("#EXTM3U\n#EXTINF:{},{}\n", info.length_secs, info.title.replace(['\n', '\r'], " "));
@@ -926,15 +1000,31 @@ pub fn fetch_ffmpeg(cx: &mut App) {
     repaint_while(&FFMPEG_FETCHING, cx);
     cx.spawn(async move |cx| {
         let res = crate::ui::blocking(|| -> anyhow::Result<()> {
+            struct RemoveDirOnDrop(std::path::PathBuf);
+            impl Drop for RemoveDirOnDrop {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
             let dir = ffmpeg_dir();
             let tmp = store::data_dir().join("ffmpeg-download");
             let _ = std::fs::remove_dir_all(&tmp);
             std::fs::create_dir_all(&tmp)?;
+            let _cleanup_tmp = RemoveDirOnDrop(tmp.clone());
             let archive = tmp.join(FFMPEG_ASSET.2);
             download_github_asset_progress(FFMPEG_ASSET, &archive, Some(&FFMPEG_PCT))?;
             FFMPEG_PCT.store(UNPACKING, Ordering::SeqCst);
-            // Windows 10+ ships bsdtar, which reads zip files; GNU tar unpacks .tar.xz
-            let mut c = Command::new("tar");
+            // Windows 10+ ships bsdtar in System32 (which reads zip files). Prefer
+            // System32\tar.exe explicitly so Git Bash / MSYS2 GNU tar on PATH cannot hijack it.
+            let tar_bin = if cfg!(windows) {
+                std::env::var_os("SystemRoot")
+                    .map(|root| std::path::PathBuf::from(root).join("System32").join("tar.exe"))
+                    .filter(|p| p.is_file())
+                    .unwrap_or_else(|| std::path::PathBuf::from("tar"))
+            } else {
+                std::path::PathBuf::from("tar")
+            };
+            let mut c = Command::new(tar_bin);
             c.arg(if cfg!(windows) { "-xf" } else { "-xJf" }).arg(&archive).arg("-C").arg(&tmp);
             hide_window(&mut c);
             if !c.status()?.success() {
@@ -946,14 +1036,18 @@ pub fn fetch_ffmpeg(cx: &mut App) {
                 .map(|e| e.path().join("bin"))
                 .find(|p| p.join(exe).is_file())
                 .ok_or_else(|| anyhow::anyhow!("{exe} not found in the archive"))?;
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir)?;
+            // Copy into a staging directory before replacing the existing FFmpeg so a
+            // partial failure never deletes a previously working installation.
+            let staging = store::data_dir().join("ffmpeg-staging");
+            let _ = std::fs::remove_dir_all(&staging);
+            std::fs::create_dir_all(&staging)?;
+            let _cleanup_staging = RemoveDirOnDrop(staging.clone());
             for e in std::fs::read_dir(&bin)?.filter_map(Result::ok) {
                 // ffmpeg and ffprobe (and on Windows their DLLs); ffplay isn't needed
                 if e.file_name().to_string_lossy().starts_with("ffplay") {
                     continue;
                 }
-                let to = dir.join(e.file_name());
+                let to = staging.join(e.file_name());
                 std::fs::copy(e.path(), &to)?;
                 #[cfg(unix)]
                 {
@@ -961,7 +1055,13 @@ pub fn fetch_ffmpeg(cx: &mut App) {
                     std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755))?;
                 }
             }
-            let _ = std::fs::remove_dir_all(&tmp);
+            let _ = std::fs::remove_dir_all(&dir);
+            if std::fs::rename(&staging, &dir).is_err() {
+                std::fs::create_dir_all(&dir)?;
+                for e in std::fs::read_dir(&staging)?.filter_map(Result::ok) {
+                    std::fs::copy(e.path(), dir.join(e.file_name()))?;
+                }
+            }
             Ok(())
         })
         .await;
@@ -1004,14 +1104,21 @@ pub fn fetch_ytdlp(cx: &mut App) {
             let name = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
             let dest = store::data_dir().join(name);
             let tmp = store::data_dir().join(format!("{name}.part"));
-            download_github_asset_progress(YTDLP_ASSET, &tmp, Some(&YTDLP_PCT))?;
+            let _ = std::fs::remove_file(&tmp);
+            if let Err(e) = download_github_asset_progress(YTDLP_ASSET, &tmp, Some(&YTDLP_PCT)) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
             }
             let _ = std::fs::remove_file(&dest);
-            std::fs::rename(&tmp, &dest)?;
+            if let Err(e) = std::fs::rename(&tmp, &dest) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
             streams::reset_ytdlp_cache();
             if streams::ytdlp_path().is_none() {
                 anyhow::bail!("the downloaded yt-dlp does not run");
@@ -1114,5 +1221,13 @@ mod name_tests {
         assert_eq!(super::custom_name(&v, "  "), None);
         assert_eq!(super::custom_name(&v, "{channel} - {title} ({id})").as_deref(), Some("Chan - A_B_ test_ (e_04ZrNroTo)"));
         assert_eq!(super::custom_name(&v, "{title}...").as_deref(), Some("A_B_ test_"));
+    }
+
+    #[test]
+    fn escapes_windows_reserved_names_and_trailing_dots() {
+        assert_eq!(super::sanitize("CON"), "_CON");
+        assert_eq!(super::sanitize("nul.txt"), "_nul.txt");
+        assert_eq!(super::sanitize("com1... "), "_com1");
+        assert_eq!(super::sanitize("normal.video..."), "normal.video");
     }
 }

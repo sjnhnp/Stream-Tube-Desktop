@@ -138,13 +138,95 @@ pub fn icon(name: &str) -> Svg {
 
 // ───────────────────────── background work ─────────────────────────
 
-/// Runs blocking work on a dedicated OS thread and returns a future for its result.
+type BlockingJob = Box<dyn FnOnce() + Send + 'static>;
+
+struct BlockingPoolState {
+    jobs: std::collections::VecDeque<BlockingJob>,
+    workers: usize,
+    idle: usize,
+}
+
+struct BlockingPool {
+    state: parking_lot::Mutex<BlockingPoolState>,
+    cv: parking_lot::Condvar,
+}
+
+fn blocking_pool() -> &'static BlockingPool {
+    static POOL: std::sync::OnceLock<BlockingPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| BlockingPool {
+        state: parking_lot::Mutex::new(BlockingPoolState {
+            jobs: std::collections::VecDeque::new(),
+            workers: 0,
+            idle: 0,
+        }),
+        cv: parking_lot::Condvar::new(),
+    })
+}
+
+/// Runs blocking work on a bounded, reusable OS thread pool and returns a future for its result.
 pub fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> impl std::future::Future<Output = T> {
+    const MAX_WORKERS: usize = 64;
+    let pool = blocking_pool();
+
     let (tx, rx) = futures::channel::oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(f());
+    let job: BlockingJob = Box::new(move || {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(val) => {
+                let _ = tx.send(val);
+            }
+            Err(_) => {
+                eprintln!("streamtube: background worker task panicked");
+            }
+        }
     });
-    async move { rx.await.expect("worker thread panicked") }
+
+    let spawn_worker = {
+        let mut s = pool.state.lock();
+        s.jobs.push_back(job);
+        if s.idle > 0 {
+            pool.cv.notify_one();
+            false
+        } else if s.workers < MAX_WORKERS {
+            s.workers += 1;
+            true
+        } else {
+            pool.cv.notify_one();
+            false
+        }
+    };
+    if spawn_worker {
+        let started = std::thread::Builder::new().name("ui-blocking".into()).spawn(move || {
+            let mut s = pool.state.lock();
+            loop {
+                if let Some(job) = s.jobs.pop_front() {
+                    drop(s);
+                    job();
+                    s = pool.state.lock();
+                    continue;
+                }
+                s.idle += 1;
+                let timed_out = pool.cv.wait_for(&mut s, std::time::Duration::from_secs(30)).timed_out();
+                s.idle -= 1;
+                if timed_out && s.jobs.is_empty() {
+                    s.workers -= 1;
+                    return;
+                }
+            }
+        });
+        if started.is_err() {
+            pool.state.lock().workers -= 1;
+        }
+    }
+    async move {
+        match rx.await {
+            Ok(v) => v,
+            Err(_) => {
+                // Worker panicked (already logged); keep this task parked rather than
+                // panicking on the GPUI main UI thread and crashing the app.
+                std::future::pending::<T>().await
+            }
+        }
+    }
 }
 
 // ───────────────────────── HTTP client for gpui img() ─────────────────────────

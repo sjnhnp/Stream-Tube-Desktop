@@ -41,7 +41,13 @@ fn add_icon(window: HWND) -> bool {
     // SAFETY: Both the shared icon resource and the main HWND belong to this process.
     unsafe {
         let module = GetModuleHandleW(None).ok().map(|module| HINSTANCE(module.0));
-        let Ok(app_icon) = LoadIconW(module, PCWSTR(1usize as *const u16)) else { return false };
+        let accent = crate::ui::app_icon::icon_accent(crate::store::settings_snapshot().accent);
+        let res_id = crate::ui::app_icon::resource_id(accent) as usize;
+        let Ok(app_icon) = LoadIconW(module, PCWSTR(res_id as *const u16))
+            .or_else(|_| LoadIconW(module, PCWSTR(1usize as *const u16)))
+        else {
+            return false;
+        };
         icon.hIcon = app_icon;
         if !Shell_NotifyIconW(NIM_ADD, &icon).as_bool() {
             return false;
@@ -60,9 +66,14 @@ fn remove_icon(window: HWND) {
 fn restore_native(window: HWND) {
     remove_icon(window);
     HIDDEN.set(None);
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsIconic(hwnd: isize) -> i32;
+    }
     // SAFETY: This is the HWND passed by Windows to the tray callback.
     unsafe {
-        let _ = ShowWindowAsync(window, SW_SHOW);
+        let cmd = if IsIconic(window.0 as isize) != 0 { SW_RESTORE } else { SW_SHOW };
+        let _ = ShowWindowAsync(window, cmd);
         let _ = SetForegroundWindow(window);
     }
 }
@@ -123,7 +134,7 @@ extern "system" fn window_message(window: HWND, message: u32, wparam: WPARAM, lp
         }
         return LRESULT(0);
     }
-    if TASKBAR_CREATED.get() == Some(&message) && HIDDEN.get() == Some(window) && !add_icon(window) {
+    if message != 0 && TASKBAR_CREATED.get() == Some(&message) && HIDDEN.get() == Some(window) && !add_icon(window) {
         restore_native(window);
     }
     if message == WM_NCDESTROY {

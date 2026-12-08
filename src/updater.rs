@@ -8,12 +8,9 @@ use anyhow::{Context as _, Result, anyhow};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const REPO: &str = "Avaneesh-Inamdar/Stream-Tube-Desktop";
-/// Where release files may come from. The project is moving to the StreamTubeProject
-/// organization; once it has, GitHub serves the files from there, so versions from
-/// before the move have to accept both places to keep updating.
-const RELEASE_REPOS: [&str; 2] = [REPO, "StreamTubeProject/Stream-Tube-Desktop"];
-pub const RELEASES_PAGE: &str = "https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/releases";
+const REPO: &str = "sjnhnp/Stream-Tube-Desktop";
+const RELEASE_REPOS: [&str; 1] = [REPO];
+pub const RELEASES_PAGE: &str = "https://github.com/sjnhnp/Stream-Tube-Desktop/releases";
 
 #[derive(Clone, Debug)]
 pub struct Release {
@@ -55,13 +52,25 @@ impl Global for Updates {}
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 pub fn current_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    option_env!("APP_VERSION")
+        .filter(|v| !v.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+fn strip_tag_prefix(v: &str) -> &str {
+    let v = v.trim();
+    for prefix in ["windows-", "win-", "desktop-", "android-"] {
+        if v.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)) {
+            return v[prefix.len()..].trim_start_matches(['v', 'V']);
+        }
+    }
+    v.trim_start_matches(['v', 'V'])
 }
 
 /// (major, minor, patch, stage, stage number). A plain release ranks above any
 /// alpha / beta / rc of the same number.
 fn parse_version(v: &str) -> (u64, u64, u64, u32, u64) {
-    let v = v.trim().trim_start_matches(['v', 'V']);
+    let v = strip_tag_prefix(v);
     let (core, pre) = v.split_once('-').unwrap_or((v, ""));
     let mut n = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
     let (a, b, c) = (n.next().unwrap_or(0), n.next().unwrap_or(0), n.next().unwrap_or(0));
@@ -133,28 +142,38 @@ pub(crate) fn file_sha256(path: &std::path::Path) -> Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// The newest published release, if it is newer than this build.
-pub fn check() -> Result<Option<Release>> {
-    let v = http::get_json(&format!("https://api.github.com/repos/{REPO}/releases?per_page=15"))?;
-    let list = v.as_array().ok_or_else(|| anyhow!("unexpected reply from GitHub"))?;
-    let newest = list
+/// Selects the newest non-draft release from a GitHub releases JSON array
+/// that includes an installer/archive for this platform, so releases for other
+/// platforms (e.g. Android APKs) never mask or trigger false desktop updates.
+fn select_release(list: &[Value], current: &str) -> Option<Release> {
+    let (tag, r, asset) = list
         .iter()
         .filter(|r| !r.get("draft").and_then(Value::as_bool).unwrap_or(false))
-        .filter_map(|r| Some((r.get("tag_name")?.as_str()?.to_string(), r)))
-        .max_by(|a, b| parse_version(&a.0).cmp(&parse_version(&b.0)));
-    let Some((tag, r)) = newest else { return Ok(None) };
-    if !is_newer(&tag, current_version()) {
-        return Ok(None);
+        .filter_map(|r| {
+            let tag = r.get("tag_name")?.as_str()?.to_string();
+            let asset = r.get("assets").and_then(Value::as_array).and_then(|a| pick_asset(a))?;
+            Some((tag, r, asset))
+        })
+        .max_by(|a, b| parse_version(&a.0).cmp(&parse_version(&b.0)))?;
+    if !is_newer(&tag, current) {
+        return None;
     }
     let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-    Ok(Some(Release {
+    Some(Release {
         name: Some(s("name")).filter(|n| !n.is_empty()).unwrap_or_else(|| tag.clone()),
         tag,
         notes: s("body"),
         page: s("html_url"),
         prerelease: r.get("prerelease").and_then(Value::as_bool).unwrap_or(false),
-        asset: r.get("assets").and_then(Value::as_array).and_then(|a| pick_asset(a)),
-    }))
+        asset: Some(asset),
+    })
+}
+
+/// The newest published release, if it is newer than this build.
+pub fn check() -> Result<Option<Release>> {
+    let v = http::get_json(&format!("https://api.github.com/repos/{REPO}/releases?per_page=30"))?;
+    let list = v.as_array().ok_or_else(|| anyhow!("unexpected reply from GitHub"))?;
+    Ok(select_release(list, current_version()))
 }
 
 fn set_status(st: Status, cx: &mut App) {
@@ -279,14 +298,18 @@ pub fn install(cx: &mut App) {
         *r2.lock() = Some(res);
     });
     cx.spawn(async move |cx| {
+        let mut last_pct = -1.0f32;
         let res = loop {
             cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
             if let Some(r) = result.lock().take() {
                 break r;
             }
             let p = *progress.lock();
-            let rel2 = rel.clone();
-            cx.update(|cx| set_status(Status::Downloading(rel2, p), cx));
+            if (p - last_pct).abs() >= 0.005 || (p >= 1.0 && last_pct < 1.0) {
+                last_pct = p;
+                let rel2 = rel.clone();
+                cx.update(|cx| set_status(Status::Downloading(rel2, p), cx));
+            }
         };
         cx.update(|cx| match res {
             Ok(path) => run_installer(&path, rel, cx),
@@ -353,6 +376,41 @@ mod tests {
         destination.push(dir);
         assert!(command.get_args().any(|arg| arg == "/PORTABLEUPDATE=1"));
         assert!(command.get_args().any(|arg| arg == destination));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefers_newest_release_with_matching_platform_asset() {
+        let ext = if cfg!(windows) { "setup.exe" } else { "linux-x86_64.tar.gz" };
+        let good = format!("StreamTube-1.0.7-{ext}");
+        let android_only = serde_json::json!({
+            "tag_name": "android-v2.0.0",
+            "name": "Android 2.0.0",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://example.invalid/android",
+            "body": "",
+            "assets": [{ "name": "StreamTube-Android-2.0.0.apk", "browser_download_url": format!("https://github.com/{}/releases/download/android-v2.0.0/StreamTube-Android-2.0.0.apk", super::REPO), "size": 10 }]
+        });
+        // An Android-only release must never trigger a desktop update.
+        assert!(super::select_release(std::slice::from_ref(&android_only), "1.0.6").is_none());
+
+        let releases = vec![
+            android_only,
+            serde_json::json!({
+                "tag_name": "win-v1.0.7",
+                "name": "Stream Tube for Windows 1.0.7",
+                "draft": false,
+                "prerelease": false,
+                "html_url": "https://example.invalid/desktop",
+                "body": "",
+                "assets": [{ "name": good, "browser_download_url": format!("https://github.com/{}/releases/download/win-v1.0.7/{good}", super::REPO), "size": 10 }]
+            }),
+        ];
+        let picked = super::select_release(&releases, "1.0.6").expect("desktop release");
+        assert_eq!(picked.tag, "win-v1.0.7");
+        assert!(picked.asset.is_some());
+        assert!(super::select_release(&releases, "1.0.7").is_none());
     }
     #[test]
     fn versions() {
@@ -362,6 +420,9 @@ mod tests {
         assert!(is_newer("v0.2.0-alpha", "0.1.0"));
         assert!(!is_newer("v0.1.0-alpha", "0.1.0-alpha"));
         assert!(!is_newer("v0.1.0-alpha", "0.1.0"));
+        assert!(is_newer("win-v1.0.7", "1.0.6"));
+        assert!(!is_newer("win-v1.0.6", "1.0.6"));
+        assert!(is_newer("win-v1.2", "1.1"));
     }
 
     #[test]
@@ -371,14 +432,13 @@ mod tests {
             serde_json::json!({ "name": name, "browser_download_url": url, "size": 5, "digest": format!("sha256:{}", "AB".repeat(32)) })
         };
         let good = format!("StreamTube-1.0.0-{ext}");
-        let ok = pick_asset(&[asset(&good, &format!("https://github.com/{}/releases/download/v1.0.0/{good}", super::REPO))]).unwrap();
+        let ok = pick_asset(&[asset(&good, &format!("https://github.com/{}/releases/download/win-v1.0.0/{good}", super::REPO))]).unwrap();
         assert_eq!(ok.sha256.as_deref(), Some("ab".repeat(32).as_str()));
-        // another repository, or a name that is a path
+        // other repositories or path traversal names are rejected
         assert!(pick_asset(&[asset(&good, &format!("https://github.com/someone/else/releases/download/v1.0.0/{good}"))]).is_none());
         assert!(pick_asset(&[asset(&format!("..\\{good}"), &format!("https://github.com/{}/releases/download/v1.0.0/x", super::REPO))]).is_none());
-        // the organization the project is moving to, but not names that only start the same
-        assert!(pick_asset(&[asset(&good, &format!("https://github.com/StreamTubeProject/Stream-Tube-Desktop/releases/download/v1.0.0/{good}"))]).is_some());
-        assert!(pick_asset(&[asset(&good, &format!("https://github.com/StreamTubeProject/Stream-Tube-Desktop-fork/releases/download/v1.0.0/{good}"))]).is_none());
-        assert!(pick_asset(&[asset(&good, &format!("https://github.com/StreamTubeProjectX/Stream-Tube-Desktop/releases/download/v1.0.0/{good}"))]).is_none());
+        assert!(pick_asset(&[asset(&good, &format!("https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/releases/download/v1.0.0/{good}"))]).is_none());
+        assert!(pick_asset(&[asset(&good, &format!("https://github.com/StreamTubeProject/Stream-Tube-Desktop/releases/download/v1.0.0/{good}"))]).is_none());
+        assert!(pick_asset(&[asset(&good, &format!("https://github.com/{}-fork/releases/download/v1.0.0/{good}", super::REPO))]).is_none());
     }
 }

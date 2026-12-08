@@ -14,3 +14,7 @@ least 1.9 times (and at least 24px) further along the other axis, the same
 ratio `OngoingScroll` uses to unlock trackpad scrolls. The content then catches
 up with the finger's whole travel along the new axis. Test:
 `pan_switches_axis_when_finger_turns`.
+
+`RenderImage::into_raw_bytes` in `src/assets.rs` allows video frame buffers
+whose GPU atlas tiles have been released to be recycled into a buffer pool
+instead of reallocating multi-megabyte buffers every frame.

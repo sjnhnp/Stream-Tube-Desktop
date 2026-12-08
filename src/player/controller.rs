@@ -404,14 +404,14 @@ impl Player {
     }
 
     /// Background play with the window minimized or in the tray: audio goes on,
-    /// video decoding stops until the window is back.
-    /// Decoding stops only after the window has stayed hidden for a while:
-    /// turning video back on makes mpv refetch and rebuffer it, so a quick
+    /// video decoding stops until the window is back according to `bg_video_suspend_secs`
+    /// (`-1` = never stop, `0` = immediately, `> 0` = after N seconds; default 60s).
+    /// Turning video back on makes mpv refetch and rebuffer it, so a quick
     /// minimize and restore would otherwise stall on a black picture (#427).
     pub(crate) fn set_window_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
-        const STOP_VIDEO_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
         self.hide_generation = self.hide_generation.wrapping_add(1);
-        if !hidden {
+        let delay_secs = store::settings_snapshot().bg_video_suspend_secs;
+        if !hidden || delay_secs < 0 {
             if self.window_hidden {
                 self.window_hidden = false;
                 self.update_video_output(cx);
@@ -421,11 +421,17 @@ impl Player {
         if self.window_hidden {
             return;
         }
+        if delay_secs == 0 {
+            self.window_hidden = true;
+            self.update_video_output(cx);
+            return;
+        }
         let generation = self.hide_generation;
+        let delay = std::time::Duration::from_secs(delay_secs as u64);
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(STOP_VIDEO_AFTER).await;
+            cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |p, cx| {
-                if p.hide_generation == generation && !p.window_hidden {
+                if p.hide_generation == generation && !p.window_hidden && store::settings_snapshot().bg_video_suspend_secs >= 0 {
                     p.window_hidden = true;
                     p.update_video_output(cx);
                 }
@@ -455,7 +461,10 @@ impl Player {
     pub(crate) fn release_tab_engine(&mut self, cx: &mut Context<Self>) {
         self.stop(cx);
         self.engine_generation += 1;
-        self.mpv = None;
+        // Shutting mpv down joins its threads and runs a sync quit command; keep it off the UI thread.
+        if let Some(m) = self.mpv.take() {
+            std::thread::spawn(move || drop(m));
+        }
     }
 
     fn ensure_mpv(&mut self, cx: &mut Context<Self>) -> Option<Arc<Mpv>> {
@@ -609,17 +618,22 @@ impl Player {
         match ev {
             MpvEvent::Frame => {
                 if !self.foreground && !self.in_pip {
-                    if let Some(mpv) = &self.mpv { let _ = mpv.take_frame(); }
+                    if let Some(mpv) = &self.mpv {
+                        if let Some(f) = mpv.take_frame() {
+                            mpv.recycle_frame(f.data);
+                        }
+                    }
                     return;
                 }
                 let t0 = std::time::Instant::now();
                 crate::perf::add(&crate::perf::UI_FRAMES, 1);
                 let _g = scopeguard(move || crate::perf::add(&crate::perf::UI_HANDLE_US, t0.elapsed().as_micros() as u64));
-                if let Some(m) = &self.mpv {
+                if let Some(m) = self.mpv.clone() {
                     if let Some(f) = m.take_frame() {
                         // A seek or reload can redraw an empty surface before
                         // the first decoded picture at the new position arrives.
                         if self.hold_picture == Some(f.picture_serial) {
+                            m.recycle_frame(f.data);
                             return;
                         }
                         self.hold_picture = None;
@@ -646,10 +660,13 @@ impl Player {
                             if let Some(old) = self.frame.replace(img) {
                                 self.old_frames.push(old);
                             }
-                            // drop textures of frames that are no longer displayed
+                            // drop textures of frames that are no longer displayed and return their buffers to the pool
                             while self.old_frames.len() > 1 {
                                 let o = self.old_frames.remove(0);
-                                cx.drop_image(o, None);
+                                cx.drop_image(o.clone(), None);
+                                if let Some(bytes) = Arc::try_unwrap(o).ok().and_then(|img| img.into_raw_bytes()) {
+                                    m.recycle_frame(bytes);
+                                }
                             }
                             cx.notify();
                         }
@@ -1530,7 +1547,12 @@ impl Player {
         // while keeping a steady live buffer and reconnect resilience (#442).
         if info.is_live {
             opts.push("cache-secs=30".into());
-            opts.push("demuxer-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5".into());
+            // Quote the comma-separated lavf options with mpv's %len% syntax so
+            // opts.join(",") does not split them into unknown top-level options.
+            opts.push(mpv_quoted_option(
+                "demuxer-lavf-o",
+                "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5",
+            ));
         } else {
             opts.push("cache-secs=40".into());
         }
@@ -1618,6 +1640,10 @@ impl Player {
                 "af",
                 &audio_filter(&s.eq_preset, s.normalize_volume, self.streams.as_ref().and_then(|i| i.loudness_db)),
             );
+        }
+        if s.bg_video_suspend_secs < 0 && self.window_hidden {
+            self.window_hidden = false;
+            self.update_video_output(cx);
         }
         self.apply_caption_style();
         if self.video.is_some() {
@@ -2203,15 +2229,23 @@ impl Player {
     pub fn screenshot(&mut self, cx: &mut Context<Self>) {
         if let Some(m) = &self.mpv {
             let dir = dirs::picture_dir().unwrap_or_else(std::env::temp_dir).join("Stream Tube");
-            let _ = std::fs::create_dir_all(&dir);
-            let name = format!(
-                "{}-{}.png",
-                self.video.as_ref().map(|v| v.id.as_str()).unwrap_or("frame"),
-                self.time as u64
-            );
-            let path = dir.join(name);
-            let _ = m.command(&["screenshot-to-file", &path.to_string_lossy(), "video"]);
-            toast(cx, tf!("Screenshot saved to {0}", path.display()));
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                toast(cx, tf!("Screenshot failed: {0}", e));
+                return;
+            }
+            let id = self.video.as_ref().map(|v| v.id.as_str()).unwrap_or("frame");
+            let ms = (self.time.max(0.0) * 1000.0).round() as u64;
+            let mut path = dir.join(format!("{id}-{}.{:03}.png", ms / 1000, ms % 1000));
+            for n in 1u32..1000 {
+                if !path.exists() {
+                    break;
+                }
+                path = dir.join(format!("{id}-{}.{:03}-{n}.png", ms / 1000, ms % 1000));
+            }
+            match m.command(&["screenshot-to-file", &path.to_string_lossy(), "video"]) {
+                Ok(()) => toast(cx, tf!("Screenshot saved to {0}", path.display())),
+                Err(e) => toast(cx, tf!("Screenshot failed: {0}", e)),
+            }
         }
     }
 
@@ -2258,6 +2292,23 @@ impl Player {
 
     pub fn highlight(&self) -> Option<&Segment> {
         self.segments.iter().find(|s| s.action == "poi" || s.category == "poi_highlight")
+    }
+}
+
+/// Deletes leftover mpv disk-cache files from previous runs when no other
+/// instance is using the profile.
+pub fn sweep_playback_cache() {
+    if crate::links::other_instance_running() {
+        return;
+    }
+    let dir = store::data_dir().join("playback-cache");
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
     }
 }
 
@@ -2683,9 +2734,13 @@ pub fn mpv_color(rgb: u32, opacity: u32) -> String {
     format!("#{a:02X}{:06X}", rgb & 0xFFFFFF)
 }
 
+fn mpv_quoted_option(key: &str, value: &str) -> String {
+    // mpv's %length% quoting takes a byte count and keeps commas and punctuation literal.
+    format!("{key}=%{}%{value}", value.len())
+}
+
 fn mpv_media_title_option(title: &str) -> String {
-    // mpv's %length% quoting takes a byte count and keeps punctuation literal.
-    format!("force-media-title=%{}%{title}", title.len())
+    mpv_quoted_option("force-media-title", title)
 }
 
 fn premature_eof(position: f64, duration: f64) -> bool {
@@ -2715,6 +2770,10 @@ mod media_title_tests {
         assert_eq!(
             super::mpv_media_title_option("[É], 日本語"),
             "force-media-title=%15%[É], 日本語"
+        );
+        assert_eq!(
+            super::mpv_quoted_option("demuxer-lavf-o", "reconnect=1,reconnect_streamed=1"),
+            "demuxer-lavf-o=%32%reconnect=1,reconnect_streamed=1"
         );
     }
 }

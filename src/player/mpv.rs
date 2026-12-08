@@ -223,7 +223,7 @@ fn lib() -> Result<&'static (Library, Fns)> {
         if let Some(d) = &exe_dir {
             candidates.extend(LIBRARY_NAMES.iter().map(|name| d.join(name)));
         }
-        #[cfg(windows)]
+        #[cfg(all(windows, debug_assertions))]
         candidates.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/third_party/mpv/libmpv-2.dll")));
         #[cfg(not(target_os = "linux"))]
         candidates.extend(LIBRARY_NAMES.iter().map(PathBuf::from));
@@ -310,6 +310,7 @@ mod windows_loader_tests {
         let path = crate::store::data_dir().join("invalid-test-engine.dll");
         std::fs::write(&path, b"invalid DLL").unwrap();
         let error = open_library([path.clone()]).err().expect("invalid playback library");
+        let _ = std::fs::remove_file(&path);
         assert!(error.contains(&*path.to_string_lossy()));
         assert!(error.contains("193"), "{error}");
     }
@@ -393,7 +394,14 @@ unsafe fn preload_vulkan_loader() {
         return;
     }
     let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.to_path_buf())) else { return };
-    for p in [dir.join("vulkan").join("vulkan-1.dll"), std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/third_party/vulkan/vulkan-1.dll"))] {
+    #[cfg(debug_assertions)]
+    let candidates = [
+        dir.join("vulkan").join("vulkan-1.dll"),
+        std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/third_party/vulkan/vulkan-1.dll")),
+    ];
+    #[cfg(not(debug_assertions))]
+    let candidates = [dir.join("vulkan").join("vulkan-1.dll")];
+    for p in candidates {
         if p.is_file() {
             if let Ok(l) = unsafe { Library::new(&p) } {
                 // stays loaded for the life of the process
@@ -484,6 +492,7 @@ struct RenderShared {
     cv: Condvar,
     target: Mutex<(u32, u32)>,
     frame: Mutex<Option<VideoFrame>>,
+    pool: Mutex<Vec<Vec<u8>>>,
     presented_frames: AtomicU64,
     stop: AtomicBool,
     force: AtomicBool,
@@ -511,35 +520,42 @@ impl Mpv {
     pub fn new(options: &[(&str, &str)], events: impl Fn(MpvEvent) + Send + Sync + 'static) -> Result<Arc<Self>> {
         let (_, f) = lib()?;
         let events = Arc::new(events);
+        let c_options: Vec<(CString, CString)> = options
+            .iter()
+            .map(|(k, v)| Ok((CString::new(*k)?, CString::new(*v)?)))
+            .collect::<Result<_>>()?;
+        let c_observed: Vec<(CString, c_int)> = OBSERVED
+            .iter()
+            .map(|(name, fmt)| Ok((CString::new(*name)?, *fmt)))
+            .collect::<Result<_>>()?;
+        let api = CString::new("sw")?;
         unsafe {
             let h = (f.create)();
             if h.is_null() {
                 return Err(anyhow!("mpv_create failed"));
             }
-            for (k, v) in options {
-                let k = CString::new(*k)?;
-                let v = CString::new(*v)?;
+            for (k, v) in &c_options {
                 (f.set_option_string)(h, k.as_ptr(), v.as_ptr());
             }
             let rc = (f.initialize)(h);
             if rc < 0 {
+                (f.terminate_destroy)(h);
                 return Err(anyhow!("mpv_initialize failed: {}", err_str(rc)));
             }
-            for (i, (name, fmt)) in OBSERVED.iter().enumerate() {
-                let n = CString::new(*name)?;
-                (f.observe_property)(h, i as u64, n.as_ptr(), *fmt);
+            for (i, (name, fmt)) in c_observed.iter().enumerate() {
+                (f.observe_property)(h, i as u64, name.as_ptr(), *fmt);
             }
             let render = Arc::new(RenderShared {
                 wake: Mutex::new(false),
                 cv: Condvar::new(),
                 target: Mutex::new((640, 360)),
                 frame: Mutex::new(None),
+                pool: Mutex::new(Vec::with_capacity(3)),
                 presented_frames: AtomicU64::new(0),
                 stop: AtomicBool::new(false),
                 force: AtomicBool::new(false),
             });
             // render context
-            let api = CString::new("sw")?;
             let mut params = [
                 mpv_render_param { kind: RP_API_TYPE, data: api.as_ptr() as *mut c_void },
                 mpv_render_param { kind: 0, data: std::ptr::null_mut() },
@@ -550,6 +566,124 @@ impl Mpv {
                 (f.terminate_destroy)(h);
                 return Err(anyhow!("render context: {}", err_str(rc)));
             }
+
+            // Start render thread before registering the update callback so a
+            // spawn failure cannot leave a dangling pointer to `render`.
+            let r = render.clone();
+            let frame_cb = events.clone();
+            let rc_ptr = RenderCtx(rctx);
+            let t2 = match std::thread::Builder::new().name("mpv-render".into()).spawn(move || {
+                let rc_ptr = rc_ptr;
+                let (_, f) = lib().unwrap();
+                let mut buf: Vec<Block> = Vec::new();
+                let mut last_size = (0u32, 0u32);
+                let fmt = CString::new("bgr0").unwrap();
+                loop {
+                    {
+                        let mut w = r.wake.lock();
+                        while !*w && !r.stop.load(Ordering::Relaxed) {
+                            r.cv.wait(&mut w);
+                        }
+                        *w = false;
+                    }
+                    if r.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let flags = (f.rc_update)(rc_ptr.0);
+                    let forced = r.force.swap(false, Ordering::Relaxed);
+                    if flags & RENDER_UPDATE_FRAME == 0 && !forced {
+                        continue;
+                    }
+                    let (tw, th) = *r.target.lock();
+                    let w = ((tw.max(16) + 15) / 16) * 16;
+                    let h = th.max(16);
+                    let stride = w as usize * 4;
+                    let bytes = stride * h as usize;
+                    let blocks = bytes.div_ceil(64);
+                    if (w, h) != last_size {
+                        // a new size reinterprets the old pixels at a different stride, which
+                        // shows up as streaks until mpv has a frame to draw: start from black
+                        last_size = (w, h);
+                        buf.clear();
+                        buf.resize(blocks, Block([0; 64]));
+                    }
+                    let mut size = [w as c_int, h as c_int];
+                    let mut stride_v: usize = stride;
+                    let mut no_block: c_int = 0;
+                    let mut params = [
+                        mpv_render_param { kind: RP_SW_SIZE, data: size.as_mut_ptr() as *mut c_void },
+                        mpv_render_param { kind: RP_SW_FORMAT, data: fmt.as_ptr() as *mut c_void },
+                        mpv_render_param { kind: RP_SW_STRIDE, data: &mut stride_v as *mut usize as *mut c_void },
+                        mpv_render_param { kind: RP_SW_POINTER, data: buf.as_mut_ptr() as *mut c_void },
+                        mpv_render_param { kind: RP_BLOCK_FOR_TARGET_TIME, data: &mut no_block as *mut c_int as *mut c_void },
+                        mpv_render_param { kind: 0, data: std::ptr::null_mut() },
+                    ];
+                    let t0 = std::time::Instant::now();
+                    let mut info = RenderFrameInfo::default();
+                    let param = mpv_render_param { kind: RP_NEXT_FRAME_INFO, data: (&mut info as *mut RenderFrameInfo).cast() };
+                    let info_result = (f.rc_get_info)(rc_ptr.0, param);
+                    let rc = (f.rc_render)(rc_ptr.0, params.as_mut_ptr());
+                    crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
+                    crate::perf::add(&crate::perf::MPV_FRAMES, 1);
+                    if rc < 0 {
+                        continue;
+                    }
+                    // one pass: copy each pixel out with its padding byte set to opaque
+                    // (the buffer is 64-byte aligned, so reading it as u32 is fine)
+                    let src = std::slice::from_raw_parts(buf.as_ptr() as *const u32, bytes / 4);
+                    let opaque = u32::from_ne_bytes([0, 0, 0, 0xFF]);
+                    // Reuse an unpicked frame buffer or one returned from the UI buffer pool
+                    // to avoid 60 Hz multi-megabyte VirtualAlloc/VirtualFree churn on Windows.
+                    let max_reuse = bytes.saturating_mul(2);
+                    let mut data = r
+                        .frame
+                        .lock()
+                        .take()
+                        .map(|f| f.data)
+                        .filter(|d| d.capacity() >= bytes && d.capacity() <= max_reuse)
+                        .or_else(|| {
+                            let mut pool = r.pool.lock();
+                            let pos = pool.iter().position(|d| d.capacity() >= bytes && d.capacity() <= max_reuse);
+                            pos.map(|i| pool.swap_remove(i))
+                        })
+                        .unwrap_or_default();
+                    data.clear();
+                    if data.capacity() < bytes {
+                        data.reserve_exact(bytes);
+                    }
+                    for (d, &s) in data.spare_capacity_mut()[..bytes].chunks_exact_mut(4).zip(src) {
+                        let px = (s | opaque).to_ne_bytes();
+                        d[0].write(px[0]);
+                        d[1].write(px[1]);
+                        d[2].write(px[2]);
+                        d[3].write(px[3]);
+                    }
+                    // SAFETY: the loop above wrote all `bytes` bytes (bytes is w*h*4, src has w*h pixels)
+                    data.set_len(bytes);
+                    // Resizing the window and redrawing subtitles can both
+                    // repaint the last picture while the decoder is stuck.
+                    let new_picture = if info_result >= 0 {
+                        info.flags & (FRAME_PRESENT | FRAME_REDRAW | FRAME_REPEAT) == FRAME_PRESENT
+                    } else {
+                        flags & RENDER_UPDATE_FRAME != 0
+                    };
+                    let picture_serial = if new_picture {
+                        r.presented_frames.fetch_add(1, Ordering::Relaxed) + 1
+                    } else {
+                        r.presented_frames.load(Ordering::Relaxed)
+                    };
+                    *r.frame.lock() = Some(VideoFrame { width: w, height: h, data, picture_serial });
+                    frame_cb(MpvEvent::Frame);
+                }
+                (f.rc_free)(rc_ptr.0);
+            }) {
+                Ok(t) => t,
+                Err(e) => {
+                    (f.rc_free)(rctx);
+                    (f.terminate_destroy)(h);
+                    return Err(e.into());
+                }
+            };
             (f.rc_set_update_callback)(rctx, Some(on_render_update), Arc::as_ptr(&render) as *mut c_void);
 
             let handle = Arc::new(Handle(h));
@@ -558,7 +692,7 @@ impl Mpv {
             // event thread
             let ev_handle = handle.clone();
             let ev_cb = events.clone();
-            let t1 = std::thread::Builder::new().name("mpv-events".into()).spawn(move || {
+            let t1 = match std::thread::Builder::new().name("mpv-events".into()).spawn(move || {
                 let (_, f) = lib().unwrap();
                 #[cfg(windows)]
                 let (mut playing, mut has_video) = (false, false);
@@ -625,101 +759,22 @@ impl Mpv {
                 }
                 #[cfg(windows)]
                 set_playback_awake(false, false);
-            })?;
-
-            // render thread
-            let r = render.clone();
-            let frame_cb = events.clone();
-            let rc_ptr = RenderCtx(rctx);
-            let t2 = std::thread::Builder::new().name("mpv-render".into()).spawn(move || {
-                let rc_ptr = rc_ptr;
-                let (_, f) = lib().unwrap();
-                let mut buf: Vec<Block> = Vec::new();
-                let mut last_size = (0u32, 0u32);
-                let fmt = CString::new("bgr0").unwrap();
-                loop {
+            }) {
+                Ok(t) => t,
+                Err(e) => {
+                    render.stop.store(true, Ordering::Relaxed);
                     {
-                        let mut w = r.wake.lock();
-                        while !*w && !r.stop.load(Ordering::Relaxed) {
-                            r.cv.wait(&mut w);
-                        }
-                        *w = false;
+                        let mut w = render.wake.lock();
+                        *w = true;
+                        render.cv.notify_all();
                     }
-                    if r.stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let flags = (f.rc_update)(rc_ptr.0);
-                    let forced = r.force.swap(false, Ordering::Relaxed);
-                    if flags & RENDER_UPDATE_FRAME == 0 && !forced {
-                        continue;
-                    }
-                    let (tw, th) = *r.target.lock();
-                    let w = ((tw.max(16) + 15) / 16) * 16;
-                    let h = th.max(16);
-                    let stride = w as usize * 4;
-                    let bytes = stride * h as usize;
-                    let blocks = bytes.div_ceil(64);
-                    if (w, h) != last_size {
-                        // a new size reinterprets the old pixels at a different stride, which
-                        // shows up as streaks until mpv has a frame to draw: start from black
-                        last_size = (w, h);
-                        buf.clear();
-                        buf.resize(blocks, Block([0; 64]));
-                    }
-                    let mut size = [w as c_int, h as c_int];
-                    let mut stride_v: usize = stride;
-                    let mut no_block: c_int = 0;
-                    let mut params = [
-                        mpv_render_param { kind: RP_SW_SIZE, data: size.as_mut_ptr() as *mut c_void },
-                        mpv_render_param { kind: RP_SW_FORMAT, data: fmt.as_ptr() as *mut c_void },
-                        mpv_render_param { kind: RP_SW_STRIDE, data: &mut stride_v as *mut usize as *mut c_void },
-                        mpv_render_param { kind: RP_SW_POINTER, data: buf.as_mut_ptr() as *mut c_void },
-                        mpv_render_param { kind: RP_BLOCK_FOR_TARGET_TIME, data: &mut no_block as *mut c_int as *mut c_void },
-                        mpv_render_param { kind: 0, data: std::ptr::null_mut() },
-                    ];
-                    let t0 = std::time::Instant::now();
-                    let mut info = RenderFrameInfo::default();
-                    let param = mpv_render_param { kind: RP_NEXT_FRAME_INFO, data: (&mut info as *mut RenderFrameInfo).cast() };
-                    let info_result = (f.rc_get_info)(rc_ptr.0, param);
-                    let rc = (f.rc_render)(rc_ptr.0, params.as_mut_ptr());
-                    crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
-                    crate::perf::add(&crate::perf::MPV_FRAMES, 1);
-                    if rc < 0 {
-                        continue;
-                    }
-                    // one pass: copy each pixel out with its padding byte set to opaque
-                    // (the buffer is 64-byte aligned, so reading it as u32 is fine)
-                    let src = std::slice::from_raw_parts(buf.as_ptr() as *const u32, bytes / 4);
-                    let opaque = u32::from_ne_bytes([0, 0, 0, 0xFF]);
-                    // a frame the UI never picked up gives its buffer back; otherwise a
-                    // fresh one, written once (not zeroed first: ~8 MB a frame at 1080p)
-                    let mut data = r.frame.lock().take().map(|f| f.data).filter(|d| d.capacity() >= bytes).unwrap_or_default();
-                    data.clear();
-                    data.reserve_exact(bytes);
-                    for (d, s) in data.spare_capacity_mut()[..bytes].chunks_exact_mut(4).zip(src) {
-                        for (o, b) in d.iter_mut().zip((s | opaque).to_ne_bytes()) {
-                            o.write(b);
-                        }
-                    }
-                    // SAFETY: the loop above wrote all `bytes` bytes (bytes is w*h*4, src has w*h pixels)
-                    data.set_len(bytes);
-                    // Resizing the window and redrawing subtitles can both
-                    // repaint the last picture while the decoder is stuck.
-                    let new_picture = if info_result >= 0 {
-                        info.flags & (FRAME_PRESENT | FRAME_REDRAW | FRAME_REPEAT) == FRAME_PRESENT
-                    } else {
-                        flags & RENDER_UPDATE_FRAME != 0
-                    };
-                    let picture_serial = if new_picture {
-                        r.presented_frames.fetch_add(1, Ordering::Relaxed) + 1
-                    } else {
-                        r.presented_frames.load(Ordering::Relaxed)
-                    };
-                    *r.frame.lock() = Some(VideoFrame { width: w, height: h, data, picture_serial });
-                    frame_cb(MpvEvent::Frame);
+                    let _ = t2.join();
+                    // `mpv`'s Drop would otherwise call terminate_destroy after `handle` is still alive;
+                    // drop `ev_handle` and `mpv` cleanly by clearing threads before returning.
+                    drop(mpv);
+                    return Err(e.into());
                 }
-                (f.rc_free)(rc_ptr.0);
-            })?;
+            };
             mpv.threads.lock().extend([t1, t2]);
             Ok(mpv)
         }
@@ -750,6 +805,18 @@ impl Mpv {
 
     pub fn take_frame(&self) -> Option<VideoFrame> {
         self.render.frame.lock().take()
+    }
+
+    /// Returns a released frame buffer to the render thread for reuse.
+    pub fn recycle_frame(&self, mut data: Vec<u8>) {
+        if data.capacity() == 0 {
+            return;
+        }
+        data.clear();
+        let mut pool = self.render.pool.lock();
+        if pool.len() < 3 {
+            pool.push(data);
+        }
     }
 
     pub fn command(&self, args: &[&str]) -> Result<()> {
