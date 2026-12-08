@@ -253,6 +253,7 @@ private fun playerItems(s: AppSettings, e: SettingsEnv): List<PrefItem> {
     val codecs = listOf("auto" to "Automatic", "av1" to "AV1", "vp9" to "VP9", "h264" to "H.264 (AVC)")
     val timeouts = listOf(2, 3, 4, 5, 8)
     val miniPlayers = listOf("classic" to "Docked bar (Classic)", "youtube" to "Floating window (YouTube)")
+    val bgSuspendModes = listOf(60 to "After 1 minute", -1 to "Never", 0 to "Immediately")
     return listOf(
         PrefItem.Group("Quality"),
         PrefItem.Choice("Default quality on Wi-Fi", QUALITIES.map { it.second }, qualityIndex(QUALITIES, s.qualityWifi), description = "Maximum resolution to start videos at.") { e.set(K.qualityWifi, QUALITIES[it].first) },
@@ -273,6 +274,17 @@ private fun playerItems(s: AppSettings, e: SettingsEnv): List<PrefItem> {
         PrefItem.Toggle("Force original audio", "Plays the original language instead of auto-dubbed tracks", "Uses YouTube's default audio track", s.forceOriginalAudio) { e.set(K.forceOriginalAudio, it) },
         PrefItem.Group("Background & picture-in-picture"),
         PrefItem.Toggle("Background play", "Keeps playing with the screen off or in other apps", "Pauses when you leave the app", s.backgroundPlay) { e.set(K.backgroundPlay, it) },
+        PrefItem.Choice(
+            "Pause video in background",
+            bgSuspendModes.map { it.second },
+            bgSuspendModes.indexOfFirst { it.first == s.bgVideoSuspendSec }.coerceAtLeast(0),
+            enabled = s.backgroundPlay,
+            optionDescriptions = listOf(
+                "Keeps video decoding for 1 minute so a quick switch back resumes instantly",
+                "Keeps video decoding in background; always resumes instantly, uses more data",
+                "Stops video immediately in background to save the most battery and data",
+            ),
+        ) { e.set(K.bgVideoSuspendSec, bgSuspendModes[it].first) },
         PrefItem.Toggle("Picture-in-picture", "Leaving the app during playback opens a small window", "Leaving the app doesn't open a window", s.autoPip) { e.set(K.autoPip, it) },
         PrefItem.Group("Player layout"),
         PrefItem.Choice(

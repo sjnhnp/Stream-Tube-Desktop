@@ -102,6 +102,8 @@ data class AppSettings(
     val loop: Boolean = false,
     val resumePlayback: Boolean = true,
     val backgroundPlay: Boolean = true,
+    /** Seconds before stopping video decoding in background: 60 = 1 min, 0 = immediately, -1 = never. */
+    val bgVideoSuspendSec: Int = 60,
     val autoPip: Boolean = true,
     val doubleTapSeekSec: Int = 10,
     val holdForSpeed: Boolean = true,
@@ -202,6 +204,7 @@ object K {
     val loop = booleanPreferencesKey("loop")
     val resumePlayback = booleanPreferencesKey("resume_playback")
     val backgroundPlay = booleanPreferencesKey("background_play")
+    val bgVideoSuspendSec = intPreferencesKey("bg_video_suspend_sec")
     val autoPip = booleanPreferencesKey("auto_pip")
     val doubleTapSeekSec = intPreferencesKey("double_tap_seek")
     val holdForSpeed = booleanPreferencesKey("hold_for_speed")
@@ -306,6 +309,7 @@ fun Preferences.toSettings(lowRam: Boolean = false, fixedOrientation: Boolean = 
         loop = this[K.loop] ?: d.loop,
         resumePlayback = this[K.resumePlayback] ?: d.resumePlayback,
         backgroundPlay = this[K.backgroundPlay] ?: d.backgroundPlay,
+        bgVideoSuspendSec = this[K.bgVideoSuspendSec] ?: d.bgVideoSuspendSec,
         autoPip = this[K.autoPip] ?: d.autoPip,
         doubleTapSeekSec = this[K.doubleTapSeekSec] ?: d.doubleTapSeekSec,
         holdForSpeed = this[K.holdForSpeed] ?: d.holdForSpeed,

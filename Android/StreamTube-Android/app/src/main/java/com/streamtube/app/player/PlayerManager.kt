@@ -145,9 +145,15 @@ class PlayerManager(
 
     /** Set by the activity: while in picture-in-picture the app counts as visible. */
     @Volatile var inPictureInPicture = false
+        set(value) {
+            field = value
+            if (value) restoreVideoIfSuspended()
+        }
 
     private var loadJob: Job? = null
     private var tickJob: Job? = null
+    private var suspendVideoJob: Job? = null
+    private var videoSuspendedInBackground = false
     private var skippedThisView = mutableSetOf<String>()
     private var recordedHistory = false
     private var retriedAfterError = false
@@ -194,11 +200,7 @@ class PlayerManager(
 
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
-                if (!_state.value.audioOnly) {
-                    trackSelector.parameters = trackSelector.buildUponParameters()
-                        .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
-                        .build()
-                }
+                restoreVideoIfSuspended()
             }
 
             override fun onStop(owner: LifecycleOwner) {
@@ -206,11 +208,19 @@ class PlayerManager(
                 val s = settings.current
                 if (!inPictureInPicture && !s.backgroundPlay && player.isPlaying) {
                     player.pause()
-                } else if (!inPictureInPicture && s.backgroundPlay) {
-                    // Drop video decoding while playing in the background so audio stays smooth and saves battery.
-                    trackSelector.parameters = trackSelector.buildUponParameters()
-                        .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
-                        .build()
+                } else if (!inPictureInPicture && s.backgroundPlay && !_state.value.audioOnly) {
+                    suspendVideoJob?.cancel()
+                    val delaySec = s.bgVideoSuspendSec
+                    when {
+                        delaySec < 0 -> Unit // Never stop video decoding in background
+                        delaySec == 0 -> suspendVideoInBackground()
+                        else -> suspendVideoJob = scope.launch {
+                            delay(delaySec * 1000L)
+                            if (!inPictureInPicture && settings.current.backgroundPlay && !_state.value.audioOnly) {
+                                suspendVideoInBackground()
+                            }
+                        }
+                    }
                 }
             }
         })
@@ -522,12 +532,34 @@ class PlayerManager(
 
     fun stop() {
         cancelAutoplay()
+        restoreVideoIfSuspended()
         savePosition()
         loadJob?.cancel()
         player.stop()
         player.clearMediaItems()
         _state.value = PlayerState()
         _progress.value = Progress()
+    }
+
+    private fun suspendVideoInBackground() {
+        if (videoSuspendedInBackground || _state.value.audioOnly) return
+        videoSuspendedInBackground = true
+        trackSelector.parameters = trackSelector.buildUponParameters()
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
+            .build()
+    }
+
+    private fun restoreVideoIfSuspended() {
+        suspendVideoJob?.cancel()
+        suspendVideoJob = null
+        if (videoSuspendedInBackground) {
+            videoSuspendedInBackground = false
+            if (!_state.value.audioOnly) {
+                trackSelector.parameters = trackSelector.buildUponParameters()
+                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+                    .build()
+            }
+        }
     }
 
     /** Releases MediaCodec decoders & buffers without clearing the queue (e.g. before Shorts on low-RAM devices). */
