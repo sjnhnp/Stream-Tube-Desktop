@@ -61,9 +61,10 @@ pub fn prefetch_on_hover(video_id: &str) {
                     cv.wait(&mut pending);
                     continue;
                 };
+                let due = *due;
                 let now = Instant::now();
-                if *due > now {
-                    cv.wait_for(&mut pending, *due - now);
+                if due > now {
+                    cv.wait_for(&mut pending, due - now);
                     continue;
                 }
                 let Some((id, _)) = pending.take() else { continue };

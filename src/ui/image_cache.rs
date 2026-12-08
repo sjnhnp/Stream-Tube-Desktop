@@ -304,8 +304,8 @@ impl LruImageCache {
         let mut cands: Vec<(u64, u64, u64)> = self
             .items
             .iter()
-            .filter(|(&k, e)| k != keep_key && e.used_tick < min_active_tick && e.bytes > 0)
-            .map(|(&k, e)| (e.used_gen, e.used_tick, k))
+            .filter(|(k, e)| **k != keep_key && e.used_tick < min_active_tick && e.bytes > 0)
+            .map(|(k, e)| (e.used_gen, e.used_tick, *k))
             .collect();
         cands.sort_unstable();
         for (_, _, k) in cands {
