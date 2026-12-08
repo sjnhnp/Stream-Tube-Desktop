@@ -150,6 +150,25 @@ class PlayerManager(
             if (value) restoreVideoIfSuspended()
         }
 
+    /** When the picture-in-picture window was last closed (elapsedRealtime, 0 = never). */
+    @Volatile private var pipDismissedAt = 0L
+
+    /**
+     * The PiP window was closed (X or dragged away), not expanded. Like YouTube: pause, keep the
+     * queue, position and notification so the app reopens where it was. Safe to call twice.
+     */
+    fun onPipDismissed() {
+        pipDismissedAt = android.os.SystemClock.elapsedRealtime()
+        inPictureInPicture = false
+        cancelAutoplay()
+        if (player.playWhenReady) player.pause()
+        savePosition()
+    }
+
+    /** Whether a task removal right now comes from closing the PiP window rather than Recents. */
+    fun isPipDismiss(): Boolean =
+        PipDismissPolicy.isPipDismiss(inPictureInPicture, pipDismissedAt, android.os.SystemClock.elapsedRealtime())
+
     private var loadJob: Job? = null
     private var tickJob: Job? = null
     private var suspendVideoJob: Job? = null

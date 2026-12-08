@@ -22,7 +22,10 @@ class PlaybackService : MediaSessionService() {
         val forwarding = QueuePlayer(manager.player, manager)
         val open = PendingIntent.getActivity(
             this, 0,
-            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra(MainActivity.EXTRA_OPEN_PLAYER, true),
+            // NEW_TASK: the activity may be gone (e.g. after the PiP window was closed).
+            Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(MainActivity.EXTRA_OPEN_PLAYER, true),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         session = MediaSession.Builder(this, forwarding).setSessionActivity(open).build()
@@ -33,9 +36,22 @@ class PlaybackService : MediaSessionService() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         val container = (application as StreamTubeApp).container
         val p = session?.player
-        if (p == null || !p.playWhenReady || p.mediaItemCount == 0 || !container.settings.current.backgroundPlay) {
-            p?.pause()
-            stopSelf()
+        // Closing the PiP window also removes the task; that must not kill the service and its
+        // notification (and with them the process), only swiping the app out of Recents may.
+        val pipDismiss = container.isPlayerInitialized() && container.player.isPipDismiss()
+        val action = PipDismissPolicy.onTaskRemoved(
+            hasMedia = p != null && p.mediaItemCount > 0,
+            playWhenReady = p?.playWhenReady == true,
+            backgroundPlay = container.settings.current.backgroundPlay,
+            pipDismiss = pipDismiss,
+        )
+        when (action) {
+            TaskRemovedAction.KeepPlaying -> Unit
+            TaskRemovedAction.PauseKeepNotification -> container.player.onPipDismissed()
+            TaskRemovedAction.StopService -> {
+                p?.pause()
+                stopSelf()
+            }
         }
     }
 

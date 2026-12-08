@@ -58,7 +58,7 @@ git merge --no-commit --no-ff upstream/main
 $env:JAVA_HOME = "C:\Program Files\Java\jdk-17"   # 若本机装了 JDK 21 则优先用 JDK 21（可跑 Robolectric）
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 Set-Location Android\StreamTube-Android
-.\gradlew.bat compileReleaseKotlin compileDebugKotlin testDebugUnitTest --tests "com.streamtube.app.AppUpdaterTest" --tests "com.streamtube.app.NewFeaturesTest" --tests "com.streamtube.app.LiveChatTest" --tests "com.streamtube.app.EndScreenTest" --tests "com.streamtube.app.LocaleParseTest" --tests "com.streamtube.app.RotationExitTest" --no-daemon --console=plain
+.\gradlew.bat compileReleaseKotlin compileDebugKotlin testDebugUnitTest --tests "com.streamtube.app.AppUpdaterTest" --tests "com.streamtube.app.NewFeaturesTest" --tests "com.streamtube.app.LiveChatTest" --tests "com.streamtube.app.EndScreenTest" --tests "com.streamtube.app.LocaleParseTest" --tests "com.streamtube.app.RotationExitTest" --tests "com.streamtube.app.PipDismissPolicyTest" --no-daemon --console=plain
 ```
 > 若本机有 JDK 21，额外加跑 `LibraryDbTest`、`LogicTest`、`AccountSyncTest`。
 
@@ -109,6 +109,7 @@ Set-Location Android\StreamTube-Android
 | `ui/screens/watch/PlayerControls.kt` | 1. 长按 2x 加速前保存 `val prevSpeed = latestState.speed`，并在 `try..finally` 中恢复（防止原非 1x 倍速被重置为 1.0x）<br>2. 退出全屏/销毁时恢复 `BRIGHTNESS_OVERRIDE_NONE` 防止锁死亮度<br>3. `maxVol.coerceAtLeast(1f)` 防除零 | 检查上游是否已修这 3 个问题；未修则保留。 |
 | `ui/screens/comments/CommentsController.kt` | `reloadSorted()` 去重 `.distinctBy { x -> x.id }` 防 `LazyColumn` 重复 Key 崩溃；`load()` 与 `reloadSorted()` 同步取消 `timedJob` | 检查上游是否已修；未修则保留。 |
 | `player/PlaybackService.kt` | `onTaskRemoved()` 检查 `!container.settings.current.backgroundPlay`，关闭后台播放时暂停并停止服务 | 检查上游是否已修；未修则保留。 |
+| `player/PipDismissPolicy.kt`（新增）、`player/PlaybackService.kt`、`player/PlayerManager.kt`、`MainActivity.kt`、`PipDismissPolicyTest.kt` | **关闭画中画（X / 拖走）不再等于杀掉 App**（对齐 YouTube）：<br>1. `MainActivity.onPictureInPictureModeChanged(false)` 在 `lifecycle` 未达 `STARTED` 时判定为“关闭画中画”（区别于放大回 App），调用 `PlayerManager.onPipDismissed()`：暂停但保留队列/进度/通知<br>2. `PlaybackService.onTaskRemoved()` 通过 `PipDismissPolicy`（`inPictureInPicture` 或 5 秒窗口内关闭过 PiP）区分“关闭 PiP”与“从最近任务划掉”：前者只暂停、**不 `stopSelf()`**（通知栏控制条与进程保留，重新打开直接回到视频）；后者保持原逻辑（未播放或关闭后台播放则停止服务）<br>3. 通知 `PendingIntent` 加 `FLAG_ACTIVITY_NEW_TASK`；`openPlayer`/`openDownloads` 改为 `Channel(CONFLATED)`，Activity 重建时点击通知不再丢事件 | 若上游重写 `PlaybackService`/PiP 逻辑，务必保留“关闭 PiP 不停止服务”的分支与 `PipDismissPolicyTest`。 |
 
 ---
 

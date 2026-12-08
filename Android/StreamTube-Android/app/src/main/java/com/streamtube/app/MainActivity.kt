@@ -26,6 +26,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
@@ -35,14 +36,18 @@ import com.streamtube.app.player.PlaybackService
 import com.streamtube.app.ui.ActivityHooks
 import com.streamtube.app.ui.RotationExit
 import com.streamtube.app.ui.StreamTubeRoot
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity(), ActivityHooks {
     private val container get() = (application as StreamTubeApp).container
     private val links = MutableSharedFlow<String>(replay = 1, extraBufferCapacity = 4)
-    private val openPlayer = MutableSharedFlow<Unit>(extraBufferCapacity = 2)
-    private val openDownloads = MutableSharedFlow<Unit>(extraBufferCapacity = 2)
+    // Buffered until the UI collects them: a notification tap that recreates the activity
+    // (e.g. after the PiP window was closed) arrives in onCreate, before Compose is collecting.
+    private val openPlayer = Channel<Unit>(Channel.CONFLATED)
+    private val openDownloads = Channel<Unit>(Channel.CONFLATED)
     private var pip by mutableStateOf(false)
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var orientationListener: OrientationEventListener? = null
@@ -79,7 +84,7 @@ class MainActivity : ComponentActivity(), ActivityHooks {
         everPortrait = resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
         if (savedInstanceState == null) handleIntent(intent)
         setContent {
-            StreamTubeRoot(container, this, links, openPlayer, openDownloads)
+            StreamTubeRoot(container, this, links, openPlayer.receiveAsFlow(), openDownloads.receiveAsFlow())
         }
         container.player.player.addListener(playerListener)
         lifecycleScope.launch {
@@ -107,8 +112,8 @@ class MainActivity : ComponentActivity(), ActivityHooks {
             else -> null
         }
         if (!link.isNullOrBlank()) lifecycleScope.launch { links.emit(link) }
-        if (intent.getBooleanExtra(EXTRA_OPEN_PLAYER, false)) lifecycleScope.launch { openPlayer.emit(Unit) }
-        if (intent.getBooleanExtra(EXTRA_OPEN_DOWNLOADS, false)) lifecycleScope.launch { openDownloads.emit(Unit) }
+        if (intent.getBooleanExtra(EXTRA_OPEN_PLAYER, false)) openPlayer.trySend(Unit)
+        if (intent.getBooleanExtra(EXTRA_OPEN_DOWNLOADS, false)) openDownloads.trySend(Unit)
     }
 
     // ------------------------------------------------------------ media session
@@ -245,6 +250,11 @@ class MainActivity : ComponentActivity(), ActivityHooks {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         pip = isInPictureInPictureMode
         container.player.inPictureInPicture = isInPictureInPictureMode
+        // Leaving PiP while already stopped means the window was closed (X / dragged away),
+        // not expanded back to the app: pause but keep the service, notification and process.
+        if (!isInPictureInPictureMode && !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            container.player.onPipDismissed()
+        }
         updateKeepScreenOn()
     }
 
