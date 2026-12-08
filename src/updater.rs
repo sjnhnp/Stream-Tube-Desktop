@@ -379,7 +379,7 @@ mod tests {
         std::fs::write(dir.join("README.md"), []).unwrap();
         let command = installer_command(setup, Some(&executable));
         let mut destination = std::ffi::OsString::from("/DIR=");
-        destination.push(dir);
+        destination.push(&dir);
         assert!(command.get_args().any(|arg| arg == "/PORTABLEUPDATE=1"));
         assert!(command.get_args().any(|arg| arg == destination));
         let _ = std::fs::remove_dir_all(&dir);
