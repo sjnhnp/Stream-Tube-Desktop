@@ -876,7 +876,13 @@ static PENDING: Mutex<Vec<(VideoItem, Option<String>)>> = Mutex::new(Vec::new())
 const FFMPEG_ASSET: (&str, &str, &str) = (
     "yt-dlp/FFmpeg-Builds",
     "tags/latest",
-    if cfg!(windows) { "ffmpeg-master-latest-win64-gpl-shared.zip" } else { "ffmpeg-master-latest-linux64-gpl.tar.xz" },
+    if cfg!(all(windows, target_arch = "aarch64")) {
+        "ffmpeg-master-latest-winarm64-gpl-shared.zip"
+    } else if cfg!(windows) {
+        "ffmpeg-master-latest-win64-gpl-shared.zip"
+    } else {
+        "ffmpeg-master-latest-linux64-gpl.tar.xz"
+    },
 );
 
 /// Download sizes shown on the buttons that fetch the tools.
@@ -1089,7 +1095,17 @@ pub fn fetch_ffmpeg(cx: &mut App) {
 
 static YTDLP_FETCHING: AtomicBool = AtomicBool::new(false);
 
-const YTDLP_ASSET: (&str, &str, &str) = ("yt-dlp/yt-dlp", "latest", if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp_linux" });
+const YTDLP_ASSET: (&str, &str, &str) = (
+    "yt-dlp/yt-dlp",
+    "latest",
+    if cfg!(all(windows, target_arch = "aarch64")) {
+        "yt-dlp_arm64.exe"
+    } else if cfg!(windows) {
+        "yt-dlp.exe"
+    } else {
+        "yt-dlp_linux"
+    },
+);
 
 /// Downloads yt-dlp into the data folder, then starts the downloads waiting for it.
 pub fn fetch_ytdlp(cx: &mut App) {

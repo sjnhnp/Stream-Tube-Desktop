@@ -94,15 +94,21 @@ pub fn is_newer(tag: &str, current: &str) -> bool {
     parse_version(tag) > parse_version(current)
 }
 
-fn pick_asset(assets: &[Value]) -> Option<Asset> {
-    let want = |name: &str| {
-        let n = name.to_ascii_lowercase();
-        if cfg!(windows) {
-            n.ends_with(".exe") && n.contains("setup")
-        } else {
-            n.contains("linux") && (n.ends_with(".tar.gz") || n.ends_with(".appimage"))
+fn want_asset_for(name: &str, windows: bool, aarch64: bool) -> bool {
+    let n = name.to_ascii_lowercase();
+    if windows {
+        if !(n.ends_with(".exe") && n.contains("setup")) {
+            return false;
         }
-    };
+        let is_arm64 = n.contains("arm64") || n.contains("aarch64");
+        if aarch64 { is_arm64 } else { !is_arm64 }
+    } else {
+        n.contains("linux") && (n.ends_with(".tar.gz") || n.ends_with(".appimage"))
+    }
+}
+
+fn pick_asset(assets: &[Value]) -> Option<Asset> {
+    let want = |name: &str| want_asset_for(name, cfg!(windows), cfg!(target_arch = "aarch64"));
     assets.iter().find_map(|a| {
         let name = a.get("name")?.as_str()?;
         if !want(name) {
@@ -381,7 +387,13 @@ mod tests {
 
     #[test]
     fn prefers_newest_release_with_matching_platform_asset() {
-        let ext = if cfg!(windows) { "setup.exe" } else { "linux-x86_64.tar.gz" };
+        let ext = if cfg!(all(windows, target_arch = "aarch64")) {
+            "windows-arm64-setup.exe"
+        } else if cfg!(windows) {
+            "windows-x64-setup.exe"
+        } else {
+            "linux-x86_64.tar.gz"
+        };
         let good = format!("StreamTube-1.0.7-{ext}");
         let android_only = serde_json::json!({
             "tag_name": "android-v2.0.0",
@@ -412,6 +424,17 @@ mod tests {
         assert!(picked.asset.is_some());
         assert!(super::select_release(&releases, "1.0.7").is_none());
     }
+
+    #[test]
+    fn matches_windows_architecture_assets() {
+        assert!(super::want_asset_for("StreamTube-1.0.7-windows-x64-setup.exe", true, false));
+        assert!(super::want_asset_for("StreamTube-1.0.6-setup.exe", true, false));
+        assert!(!super::want_asset_for("StreamTube-1.0.7-windows-arm64-setup.exe", true, false));
+        assert!(super::want_asset_for("StreamTube-1.0.7-windows-arm64-setup.exe", true, true));
+        assert!(!super::want_asset_for("StreamTube-1.0.7-windows-x64-setup.exe", true, true));
+        assert!(!super::want_asset_for("StreamTube-1.0.6-setup.exe", true, true));
+        assert!(!super::want_asset_for("StreamTube-1.0.7-windows-arm64.zip", true, true));
+    }
     #[test]
     fn versions() {
         assert!(is_newer("v0.1.0", "0.1.0-alpha"));
@@ -427,7 +450,13 @@ mod tests {
 
     #[test]
     fn assets_come_from_this_repo_with_a_checksum() {
-        let ext = if cfg!(windows) { "setup.exe" } else { "linux-x86_64.tar.gz" };
+        let ext = if cfg!(all(windows, target_arch = "aarch64")) {
+            "windows-arm64-setup.exe"
+        } else if cfg!(windows) {
+            "windows-x64-setup.exe"
+        } else {
+            "linux-x86_64.tar.gz"
+        };
         let asset = |name: &str, url: &str| {
             serde_json::json!({ "name": name, "browser_download_url": url, "size": 5, "digest": format!("sha256:{}", "AB".repeat(32)) })
         };

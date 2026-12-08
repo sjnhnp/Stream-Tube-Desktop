@@ -1,23 +1,32 @@
 name: Build & Release
 
+# 统一手动构建与直发 Release 工作流（零 GitHub Actions Artifact 占用）
+# 运行时可自由选择：
+#   - windows-all   : Windows x64 + 原生 arm64 双架构并行编译，合并发布至同一 win-v* Release
+#   - windows-x64   : 仅 Windows amd64 / x64
+#   - windows-arm64 : 仅 Windows arm64 原生（windows-11-arm）
+#   - android       : 仅 Android 车机/手机通用 APK
+#   - all           : Windows x64 + Windows arm64 + Android APK 三端全并行
 on:
   workflow_dispatch:
     inputs:
       target:
-        description: 编译发布目标：windows（仅 Win 桌面端）/ android（仅车机与手机 APK）/ both（两端并行）
+        description: 编译发布目标（windows-all / windows-x64 / windows-arm64 / android / all）
         type: choice
         required: true
-        default: windows
+        default: windows-all
         options:
-          - windows
+          - windows-all
+          - windows-x64
+          - windows-arm64
           - android
-          - both
+          - all
       windows_version:
-        description: Windows 版本号，可不加 v（如 1.0.7）；留空则按上次 Windows Release 末位自动 +1
+        description: Windows 版本号，可不加 v（如 1.0.7）；留空按上次 Windows Release 末位自动 +1
         type: string
         default: ""
       android_version:
-        description: Android 版本号，可不加 v（如 1.2）；留空则按上次 Android Release 末位自动 +1
+        description: Android 版本号，可不加 v（如 1.2）；留空按上次 Android Release 末位自动 +1
         type: string
         default: ""
       run_tests:
@@ -25,7 +34,7 @@ on:
         type: boolean
         default: true
       publish_release:
-        description: 编译完成后直接发布到 GitHub Release（取消勾选则仅编译测试，不发布）
+        description: 编译完成后直接发布到 GitHub Release（取消勾选则仅做编译/测试验证）
         type: boolean
         default: true
       prerelease:
@@ -37,46 +46,70 @@ permissions:
   contents: write
 
 concurrency:
-  group: build-release-${{ inputs.target }}
+  group: build-release
   cancel-in-progress: false
 
-env:
-  # libmpv from shinchiro's mpv builds, pinned to one release and checked against
-  # its SHA-256, so a release always ships the same, known libmpv
-  MPV_URL: https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/mpv-dev-x86_64-20261111-git-bcde6b93cc.7z
-  MPV_SHA256: 273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452
-  # libmpv links against vulkan-1.dll, which PCs without a Vulkan GPU driver
-  # (e.g. Intel HD 4000) don't have; the app ships the Khronos loader, built
-  # here from a pinned tag, and loads it only when Windows has none
-  VULKAN_LOADER_TAG: v1.3.296
-
 jobs:
-  windows:
-    name: Windows (x64)
-    if: ${{ inputs.target == 'windows' || inputs.target == 'both' }}
-    runs-on: windows-latest
-    timeout-minutes: 45
+  # ───────────────────────── Windows 1/3：版本解析与草稿准备 ─────────────────────────
+  windows_prepare:
+    name: Windows prepare
+    if: ${{ inputs.target != 'android' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      prev_tag: ${{ steps.resolve.outputs.prev_tag }}
+      matrix: ${{ steps.resolve.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Resolve Windows version and release tag
-        shell: pwsh
+      - name: Resolve Windows version, matrix and release notes
+        id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          INPUT_TARGET: ${{ inputs.target }}
           INPUT_VERSION: ${{ inputs.windows_version }}
         run: |
-          $script = @'
+          python3 - <<'PY'
           import json
           import os
           import re
           import subprocess
           import sys
 
+          target = os.environ["INPUT_TARGET"].strip()
           raw_input = os.environ.get("INPUT_VERSION", "").strip()
           repo = os.environ["GH_REPO"]
+
+          ARCH_MATRIX = {
+              "x64": {
+                  "arch": "x64",
+                  "runner": "windows-latest",
+                  "cmake_arch": "x64",
+                  "mpv_url": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/mpv-dev-x86_64-20261111-git-bcde6b93cc.7z",
+                  "mpv_sha256": "273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452",
+              },
+              "arm64": {
+                  "arch": "arm64",
+                  "runner": "windows-11-arm",
+                  "cmake_arch": "ARM64",
+                  "mpv_url": "https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/mpv-dev-aarch64-20261111-git-bcde6b93cc.7z",
+                  "mpv_sha256": "a42c1cebf7366a957c7c321a20df414b80d4a55bbc65ded032d78b749c8d6445",
+              },
+          }
+
+          if target == "windows-x64":
+              arches = ["x64"]
+          elif target == "windows-arm64":
+              arches = ["arm64"]
+          else:
+              arches = ["x64", "arm64"]
+
+          matrix = [ARCH_MATRIX[a] for a in arches]
 
           def read_cargo_version():
               with open("Cargo.toml", encoding="utf-8") as f:
@@ -133,21 +166,10 @@ jobs:
                       return True
               return False
 
-          def extract_win_version(rel):
-              for asset in rel.get("assets") or []:
-                  name = (asset.get("name") or "").strip()
-                  m = re.search(r'StreamTube-(\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?)-(?:setup\.exe|windows-x64\.zip)$', name, flags=re.IGNORECASE)
-                  if m:
-                      return m.group(1)
-              ver = strip_prefix(rel.get("tag_name") or "")
-              if re.match(r'^\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?$', ver):
-                  return ver
-              return None
-
           def fetch_releases():
               proc = subprocess.run(
                   ["gh", "api", f"repos/{repo}/releases?per_page=50"],
-                  capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+                  capture_output=True, text=True, check=False,
               )
               if proc.returncode != 0 or not proc.stdout.strip():
                   return []
@@ -155,33 +177,35 @@ jobs:
               if not isinstance(data, list):
                   return []
               data.sort(key=lambda r: r.get("created_at") or "", reverse=True)
-              return data
+              return [r for r in data if isinstance(r, dict)]
 
           releases = fetch_releases()
-          existing_tags = {r.get("tag_name", "") for r in releases if isinstance(r, dict)}
-          win_releases = [r for r in releases if isinstance(r, dict) and not r.get("draft") and is_windows_release(r)]
-          cargo_ver = read_cargo_version()
+          # Only published releases consume a tag number; a failed draft can be cleanly reused.
+          published_tags = {r.get("tag_name", "") for r in releases if not r.get("draft")}
+          win_releases = [r for r in releases if not r.get("draft") and is_windows_release(r)]
 
-          best_win_ver = None
+          best_ver = None
           for r in win_releases:
-              v = extract_win_version(r)
-              if v and (best_win_ver is None or parse_ver(v) > parse_ver(best_win_ver)):
-                  best_win_ver = v
+              v = strip_prefix(r.get("tag_name") or "")
+              if re.match(r'^\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?$', v):
+                  if best_ver is None or parse_ver(v) > parse_ver(best_ver):
+                      best_ver = v
 
+          cargo_ver = read_cargo_version()
           if raw_input:
               version = strip_prefix(raw_input)
               if not re.match(r'^\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?$', version):
                   sys.exit(f"Invalid Windows version format: {raw_input}")
               tag = f"win-v{version}"
           else:
-              if best_win_ver is None:
+              if best_ver is None:
                   version = bump_version(cargo_ver)
-              elif parse_ver(cargo_ver) > parse_ver(best_win_ver):
+              elif parse_ver(cargo_ver) > parse_ver(best_ver):
                   version = cargo_ver
               else:
-                  version = bump_version(best_win_ver)
+                  version = bump_version(best_ver)
               tag = f"win-v{version}"
-              while tag in existing_tags:
+              while tag in published_tags:
                   version = bump_version(version)
                   tag = f"win-v{version}"
 
@@ -192,127 +216,8 @@ jobs:
                   prev_tag = t
                   break
 
-          print(f"Resolved Windows version={version}, tag={tag}, prev_tag={prev_tag} (Cargo.toml={cargo_ver}, latest_win={best_win_ver})")
-          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
-              env.write(f"WIN_VERSION={version}\n")
-              env.write(f"WIN_RELEASE_TAG={tag}\n")
-              env.write(f"WIN_PREV_TAG={prev_tag}\n")
-          '@
-          $scriptPath = Join-Path $env:RUNNER_TEMP 'resolve_win_version.py'
-          [System.IO.File]::WriteAllText($scriptPath, $script, [System.Text.UTF8Encoding]::new($false))
-          $env:PYTHONUTF8 = '1'
-          python $scriptPath
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      # libmpv is loaded at runtime, so building and testing don't need it
-      - name: Build Windows release binary
-        env:
-          APP_VERSION: ${{ env.WIN_VERSION }}
-        run: cargo build --release --locked
-
-      - name: Run Windows unit tests
-        if: ${{ inputs.run_tests != false }}
-        env:
-          APP_VERSION: ${{ env.WIN_VERSION }}
-        run: cargo test --release --locked
-
-      - name: Get libmpv
-        if: ${{ inputs.publish_release != false }}
-        shell: pwsh
-        run: |
-          Invoke-WebRequest -Uri $env:MPV_URL -OutFile mpv.7z
-          $hash = (Get-FileHash mpv.7z -Algorithm SHA256).Hash.ToLower()
-          if ($hash -ne $env:MPV_SHA256) { throw "libmpv archive checksum mismatch: $hash" }
-          New-Item -ItemType Directory -Force third_party/mpv | Out-Null
-          7z e -y mpv.7z libmpv-2.dll -othird_party/mpv | Out-Null
-          Get-Item third_party/mpv/libmpv-2.dll
-
-      - name: Build the Vulkan loader
-        if: ${{ inputs.publish_release != false }}
-        shell: pwsh
-        run: |
-          git clone --quiet --depth 1 --branch $env:VULKAN_LOADER_TAG https://github.com/KhronosGroup/Vulkan-Loader.git vulkan-loader
-          cmake -S vulkan-loader -B vulkan-loader/build -A x64 -D UPDATE_DEPS=ON -D BUILD_TESTS=OFF -D CMAKE_BUILD_TYPE=Release
-          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
-          cmake --build vulkan-loader/build --config Release --target vulkan
-          if ($LASTEXITCODE -ne 0) { throw "Vulkan loader build failed" }
-          New-Item -ItemType Directory -Force third_party/vulkan | Out-Null
-          $dll = Get-ChildItem -Recurse vulkan-loader/build -Filter vulkan-1.dll | Select-Object -First 1
-          Copy-Item $dll.FullName third_party/vulkan/vulkan-1.dll
-          Copy-Item vulkan-loader/LICENSE.txt third_party/vulkan/LICENSE.txt
-
-      # libmpv must load with only the bundled loader, as on a PC without a Vulkan driver
-      - name: Check libmpv loads with the bundled Vulkan loader
-        if: ${{ inputs.publish_release != false }}
-        shell: pwsh
-        run: |
-          Add-Type -Namespace Native -Name K32 -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr LoadLibraryW(string p);'
-          $v = [Native.K32]::LoadLibraryW((Resolve-Path third_party/vulkan/vulkan-1.dll).Path)
-          if ($v -eq [IntPtr]::Zero) { throw "vulkan-1.dll did not load: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
-          $m = [Native.K32]::LoadLibraryW((Resolve-Path third_party/mpv/libmpv-2.dll).Path)
-          if ($m -eq [IntPtr]::Zero) { throw "libmpv-2.dll did not load: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
-          "libmpv and the Vulkan loader load"
-
-      - name: Package Windows installer, portable zip and checksums
-        if: ${{ inputs.publish_release != false }}
-        shell: pwsh
-        run: |
-          $version = $env:WIN_VERSION
-          New-Item -ItemType Directory -Force dist | Out-Null
-
-          # installer
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            choco install innosetup -y --no-progress | Out-Null
-          }
-          & $iscc /Q "/DAppVersion=$version" installer\streamtube.iss
-          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
-
-          # portable zip: the app and libmpv, to run without installing
-          $name = "StreamTube-$version-windows-x64"
-          New-Item -ItemType Directory -Force "dist/$name" | Out-Null
-          Copy-Item target/release/streamtube.exe, third_party/mpv/libmpv-2.dll, README.md "dist/$name/"
-          New-Item -ItemType File -Path "dist/$name/streamtube.portable" | Out-Null
-          New-Item -ItemType Directory -Force "dist/$name/vulkan" | Out-Null
-          Copy-Item third_party/vulkan/vulkan-1.dll, third_party/vulkan/LICENSE.txt "dist/$name/vulkan/"
-          Copy-Item LICENSE "dist/$name/LICENSE.txt"
-          Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip"
-          Remove-Item -Recurse "dist/$name"
-
-          # SHA256SUMS.txt
-          $sums = Get-ChildItem -Path dist -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name | ForEach-Object {
-            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-            "$h  $($_.Name)"
-          }
-          $sumsPath = Join-Path (Resolve-Path dist) 'SHA256SUMS.txt'
-          [System.IO.File]::WriteAllText($sumsPath, ($sums -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
-          Get-ChildItem dist
-          Get-Content $sumsPath
-
-      - name: Generate Windows release notes
-        if: ${{ inputs.publish_release != false }}
-        shell: pwsh
-        env:
-          GH_REPO: ${{ github.repository }}
-        run: |
-          $script = @'
-          import os
-          import subprocess
-
-          version = os.environ["WIN_VERSION"]
-          tag = os.environ["WIN_RELEASE_TAG"]
-          prev_tag = os.environ.get("WIN_PREV_TAG", "").strip()
-          repo = os.environ["GH_REPO"]
-
           def git(*args):
-              return subprocess.run(
-                  ["git", "-c", "i18n.logOutputEncoding=utf-8", *args],
-                  capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
-              )
+              return subprocess.run(["git", *args], capture_output=True, text=True, check=False)
 
           rev_range = None
           if prev_tag and git("rev-parse", "--verify", f"refs/tags/{prev_tag}").returncode == 0:
@@ -328,8 +233,9 @@ jobs:
           lines = [
               f"## Stream Tube for Windows {version}",
               "",
-              f"- **安装版**：下载 **`StreamTube-{version}-setup.exe`** 安装（支持应用内自动无缝更新）。",
-              f"- **便携版**：下载 **`StreamTube-{version}-windows-x64.zip`** 解压即用（内置 `libmpv` 与 Vulkan loader，同样支持应用内无缝更新）。",
+              f"- **x64（常规 Intel / AMD 电脑）**：安装版 **`StreamTube-{version}-windows-x64-setup.exe`** / 便携版 **`StreamTube-{version}-windows-x64.zip`**",
+              f"- **ARM64 原生（Windows 11 骁龙 / ARM 电脑）**：安装版 **`StreamTube-{version}-windows-arm64-setup.exe`** / 便携版 **`StreamTube-{version}-windows-arm64.zip`**",
+              "- 安装版与便携版均支持应用内按对应架构自动无缝更新。",
               "",
               heading,
               "",
@@ -364,63 +270,266 @@ jobs:
           notes_path = os.path.join(os.environ["RUNNER_TEMP"], "win-release-notes.md")
           with open(notes_path, "w", encoding="utf-8") as f:
               f.write("\n".join(lines) + "\n")
-          print("\n".join(lines))
-          '@
-          $scriptPath = Join-Path $env:RUNNER_TEMP 'gen_win_notes.py'
-          [System.IO.File]::WriteAllText($scriptPath, $script, [System.Text.UTF8Encoding]::new($false))
-          $env:PYTHONUTF8 = '1'
-          python $scriptPath
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Publish Windows directly to GitHub Release
+          print(f"Resolved Windows version={version}, tag={tag}, prev_tag={prev_tag}, arches={arches}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"tag={tag}\n")
+              out.write(f"prev_tag={prev_tag}\n")
+              out.write(f"matrix={json.dumps(matrix)}\n")
+          PY
+
+      - name: Prepare draft GitHub Release
+        if: ${{ inputs.publish_release != false }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          WIN_VERSION: ${{ steps.resolve.outputs.version }}
+          WIN_RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          notes="${{ runner.temp }}/win-release-notes.md"
+          title="Stream Tube for Windows $WIN_VERSION"
+          if gh release view "$WIN_RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$WIN_RELEASE_TAG" --title "$title" --notes-file "$notes"
+          else
+            args=(--draft --title "$title" --notes-file "$notes" --target "${{ github.sha }}")
+            if [ "$PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            gh release create "$WIN_RELEASE_TAG" "${args[@]}"
+          fi
+
+  # ───────────────────────── Windows 2/3：x64 & arm64 原生并行构建 ─────────────────────────
+  windows_build:
+    name: Windows (${{ matrix.arch }})
+    needs: windows_prepare
+    if: ${{ inputs.target != 'android' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.windows_prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      APP_VERSION: ${{ needs.windows_prepare.outputs.version }}
+      WIN_VERSION: ${{ needs.windows_prepare.outputs.version }}
+      WIN_RELEASE_TAG: ${{ needs.windows_prepare.outputs.tag }}
+      WIN_ARCH: ${{ matrix.arch }}
+      CMAKE_ARCH: ${{ matrix.cmake_arch }}
+      MPV_URL: ${{ matrix.mpv_url }}
+      MPV_SHA256: ${{ matrix.mpv_sha256 }}
+      VULKAN_LOADER_TAG: v1.3.296
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: win-${{ matrix.arch }}
+
+      - name: Locate Windows SDK fxc.exe for GPUI shaders
+        shell: pwsh
+        run: |
+          $kitsBin = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
+          if (Test-Path $kitsBin) {
+            $prefer = if ($env:WIN_ARCH -eq 'arm64') { @('arm64', 'x64') } else { @('x64') }
+            $fxc = $null
+            foreach ($a in $prefer) {
+              $found = Get-ChildItem -Path $kitsBin -Directory -ErrorAction SilentlyContinue |
+                Sort-Object Name -Descending |
+                ForEach-Object { Join-Path $_.FullName "$a\fxc.exe" } |
+                Where-Object { Test-Path $_ } |
+                Select-Object -First 1
+              if ($found) { $fxc = $found; break }
+            }
+            if ($fxc) {
+              "GPUI_FXC_PATH=$fxc" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              Write-Host "Using fxc.exe: $fxc"
+            }
+          }
+
+      - name: Build Windows release binary
+        run: cargo build --release --locked
+
+      - name: Run Windows unit tests
+        if: ${{ inputs.run_tests != false }}
+        run: cargo test --release --locked
+
+      - name: Get libmpv (${{ matrix.arch }})
+        if: ${{ inputs.publish_release != false }}
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri $env:MPV_URL -OutFile mpv.7z
+          $hash = (Get-FileHash mpv.7z -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:MPV_SHA256) { throw "libmpv archive checksum mismatch: $hash" }
+          New-Item -ItemType Directory -Force third_party/mpv | Out-Null
+          $sevenZip = (Get-Command 7z -ErrorAction SilentlyContinue)?.Source
+          if (-not $sevenZip) { $sevenZip = "${env:ProgramFiles}\7-Zip\7z.exe" }
+          if (-not (Test-Path $sevenZip)) { $sevenZip = "${env:ProgramFiles(x86)}\7-Zip\7z.exe" }
+          & $sevenZip e -y mpv.7z libmpv-2.dll -othird_party/mpv | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "7z extraction failed" }
+          Get-Item third_party/mpv/libmpv-2.dll
+
+      - name: Build the Vulkan loader (${{ matrix.arch }})
+        if: ${{ inputs.publish_release != false }}
+        shell: pwsh
+        run: |
+          git clone --quiet --depth 1 --branch $env:VULKAN_LOADER_TAG https://github.com/KhronosGroup/Vulkan-Loader.git vulkan-loader
+          cmake -S vulkan-loader -B vulkan-loader/build -A $env:CMAKE_ARCH -D UPDATE_DEPS=ON -D BUILD_TESTS=OFF -D CMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+          cmake --build vulkan-loader/build --config Release --target vulkan
+          if ($LASTEXITCODE -ne 0) { throw "Vulkan loader build failed" }
+          New-Item -ItemType Directory -Force third_party/vulkan | Out-Null
+          $dll = Get-ChildItem -Recurse vulkan-loader/build -Filter vulkan-1.dll | Select-Object -First 1
+          Copy-Item $dll.FullName third_party/vulkan/vulkan-1.dll
+          Copy-Item vulkan-loader/LICENSE.txt third_party/vulkan/LICENSE.txt
+
+      - name: Check libmpv loads with the bundled Vulkan loader
+        if: ${{ inputs.publish_release != false }}
+        shell: pwsh
+        run: |
+          Add-Type -Namespace Native -Name K32 -MemberDefinition '[DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr LoadLibraryW(string p);'
+          $v = [Native.K32]::LoadLibraryW((Resolve-Path third_party/vulkan/vulkan-1.dll).Path)
+          if ($v -eq [IntPtr]::Zero) { throw "vulkan-1.dll did not load: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+          $m = [Native.K32]::LoadLibraryW((Resolve-Path third_party/mpv/libmpv-2.dll).Path)
+          if ($m -eq [IntPtr]::Zero) { throw "libmpv-2.dll did not load: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())" }
+          "libmpv and the Vulkan loader load natively on $env:WIN_ARCH"
+
+      - name: Package Windows installer and portable zip (${{ matrix.arch }})
+        if: ${{ inputs.publish_release != false }}
+        shell: pwsh
+        run: |
+          $version = $env:WIN_VERSION
+          $arch = $env:WIN_ARCH
+          New-Item -ItemType Directory -Force dist | Out-Null
+
+          $iscc = (Get-Command ISCC.exe -ErrorAction SilentlyContinue)?.Source
+          if (-not $iscc -and (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc -and (Test-Path "${env:ProgramFiles}\Inno Setup 6\ISCC.exe")) {
+            $iscc = "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress | Out-Null
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          & $iscc /Q "/DAppVersion=$version" "/DAppArch=$arch" installer\streamtube.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed" }
+
+          $name = "StreamTube-$version-windows-$arch"
+          New-Item -ItemType Directory -Force "dist/$name" | Out-Null
+          Copy-Item target/release/streamtube.exe, third_party/mpv/libmpv-2.dll, README.md "dist/$name/"
+          New-Item -ItemType File -Path "dist/$name/streamtube.portable" | Out-Null
+          New-Item -ItemType Directory -Force "dist/$name/vulkan" | Out-Null
+          Copy-Item third_party/vulkan/vulkan-1.dll, third_party/vulkan/LICENSE.txt "dist/$name/vulkan/"
+          Copy-Item LICENSE "dist/$name/LICENSE.txt"
+          Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip"
+          Remove-Item -Recurse "dist/$name"
+
+          $sums = Get-ChildItem -Path dist -File | Sort-Object Name | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)"
+          }
+          $sumFile = Join-Path (Resolve-Path dist) "SHA256SUMS-windows-$arch.txt"
+          [System.IO.File]::WriteAllText($sumFile, ($sums -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+          Get-ChildItem dist
+          Get-Content $sumFile
+
+      - name: Upload Windows (${{ matrix.arch }}) assets directly to Release
         if: ${{ inputs.publish_release != false }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PRERELEASE: ${{ inputs.prerelease }}
         run: |
-          $tag = $env:WIN_RELEASE_TAG
-          $title = "Stream Tube for Windows $env:WIN_VERSION"
-          $notes = Join-Path $env:RUNNER_TEMP 'win-release-notes.md'
-          $files = @(Get-ChildItem -Path dist -File | Sort-Object Name | ForEach-Object { $_.FullName })
+          $files = @(Get-ChildItem -Path dist -File | ForEach-Object { $_.FullName })
+          gh release upload $env:WIN_RELEASE_TAG @files --clobber
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $prevEap = $ErrorActionPreference
-          $ErrorActionPreference = 'Continue'
-          gh release view $tag *> $null
-          $exists = ($LASTEXITCODE -eq 0)
-          $ErrorActionPreference = $prevEap
+  # ───────────────────────── Windows 3/3：合并校验并正式发布 ─────────────────────────
+  windows_publish:
+    name: Windows publish
+    needs: [windows_prepare, windows_build]
+    if: ${{ inputs.target != 'android' && inputs.publish_release != false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      WIN_VERSION: ${{ needs.windows_prepare.outputs.version }}
+      WIN_RELEASE_TAG: ${{ needs.windows_prepare.outputs.tag }}
+      PRERELEASE: ${{ inputs.prerelease }}
+    steps:
+      - name: Merge SHA256SUMS.txt and publish Release
+        run: |
+          mkdir -p sums
+          gh release download "$WIN_RELEASE_TAG" --pattern "SHA256SUMS*.txt" --dir sums || true
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+          import subprocess
 
-          if ($exists) {
-            gh release upload $tag @files --clobber
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag --title $title --notes-file $notes
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            $argsList = @('--title', $title, '--notes-file', $notes, '--target', $env:GITHUB_SHA)
-            if ($env:PRERELEASE -eq 'true') {
-              $argsList += '--prerelease'
-            }
-            gh release create $tag @files @argsList
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          tag = os.environ["WIN_RELEASE_TAG"]
+          info = json.loads(subprocess.check_output(["gh", "release", "view", tag, "--json", "assets"], text=True))
+          asset_names = {a["name"] for a in info.get("assets", [])}
+          temp_sum_assets = sorted(n for n in asset_names if n.startswith("SHA256SUMS-windows-") and n.endswith(".txt"))
 
-          $sums = Get-Content -Path (Join-Path dist 'SHA256SUMS.txt') -Raw
-          $summary = @(
-            "### Windows Release ``$tag`` 已发布"
-            ""
-            "- 版本号：``$env:WIN_VERSION``"
-            "- 页面：https://github.com/$env:GH_REPO/releases/tag/$tag"
-            ""
-            '```'
-            $sums.TrimEnd()
-            '```'
-          ) -join "`n"
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary -Encoding UTF8
+          # Read existing SHA256SUMS.txt first, then overlay freshly uploaded per-arch files.
+          merged = {}
+          ordered_files = []
+          if os.path.isfile("sums/SHA256SUMS.txt"):
+              ordered_files.append("sums/SHA256SUMS.txt")
+          ordered_files.extend(sorted(glob.glob("sums/SHA256SUMS-windows-*.txt")))
 
+          for path in ordered_files:
+              with open(path, encoding="utf-8") as f:
+                  for line in f:
+                      parts = line.strip().split(None, 1)
+                      if len(parts) == 2:
+                          digest, fname = parts[0].lower(), parts[1].lstrip("*")
+                          if fname in asset_names and not fname.startswith("SHA256SUMS"):
+                              merged[fname] = digest
+
+          lines = [f"{merged[k]}  {k}" for k in sorted(merged)]
+          with open("SHA256SUMS.txt", "w", encoding="utf-8", newline="\n") as f:
+              f.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+
+          with open("temp_sums.txt", "w", encoding="utf-8") as f:
+              for name in temp_sum_assets:
+                  f.write(name + "\n")
+          PY
+
+          gh release upload "$WIN_RELEASE_TAG" SHA256SUMS.txt --clobber
+          while IFS= read -r tmp_name; do
+            [ -n "$tmp_name" ] && gh release delete-asset "$WIN_RELEASE_TAG" "$tmp_name" --yes || true
+          done < temp_sums.txt
+
+          edit_args=(--draft=false)
+          if [ "$PRERELEASE" = "true" ]; then
+            edit_args+=(--prerelease)
+          fi
+          gh release edit "$WIN_RELEASE_TAG" "${edit_args[@]}"
+
+          {
+            echo "### Windows Release \`$WIN_RELEASE_TAG\` 已发布"
+            echo
+            echo "- 版本号：\`$WIN_VERSION\`"
+            echo "- 页面：https://github.com/$GH_REPO/releases/tag/$WIN_RELEASE_TAG"
+            echo
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ───────────────────────── Android 车机 / 手机端 ─────────────────────────
   android:
     name: Android (APK)
-    if: ${{ inputs.target == 'android' || inputs.target == 'both' }}
+    if: ${{ inputs.target == 'android' || inputs.target == 'all' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -545,11 +654,11 @@ jobs:
               if not isinstance(data, list):
                   return []
               data.sort(key=lambda r: r.get("created_at") or "", reverse=True)
-              return data
+              return [r for r in data if isinstance(r, dict)]
 
           releases = fetch_releases()
-          existing_tags = {r.get("tag_name", "") for r in releases if isinstance(r, dict)}
-          android_releases = [r for r in releases if isinstance(r, dict) and not r.get("draft") and is_android_release(r)]
+          published_tags = {r.get("tag_name", "") for r in releases if not r.get("draft")}
+          android_releases = [r for r in releases if not r.get("draft") and is_android_release(r)]
 
           best_ver = None
           for r in android_releases:
@@ -568,7 +677,7 @@ jobs:
               else:
                   version = bump_version(best_ver)
               tag = f"android-v{version}"
-              while tag in existing_tags:
+              while tag in published_tags:
                   version = bump_version(version)
                   tag = f"android-v{version}"
 

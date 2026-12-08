@@ -1,9 +1,20 @@
 ; Stream Tube installer (Inno Setup 6)
-; Build:  ISCC.exe /DAppVersion=1.0.6 installer\streamtube.iss
+; Build:  ISCC.exe /DAppVersion=1.0.7 /DAppArch=x64 installer\streamtube.iss
+;         ISCC.exe /DAppVersion=1.0.7 /DAppArch=arm64 installer\streamtube.iss
 ; Needs a release build in target\release and libmpv-2.dll in third_party\mpv.
 
 #ifndef AppVersion
   #define AppVersion "1.0.6"
+#endif
+#ifndef AppArch
+  #define AppArch "x64"
+#endif
+#if AppArch == "arm64"
+  #define ArchAllowed "arm64"
+  #define Arch64Bit "arm64"
+#else
+  #define ArchAllowed "x64compatible"
+  #define Arch64Bit "x64compatible"
 #endif
 #define AppName "Stream Tube"
 #define AppExe "streamtube.exe"
@@ -25,7 +36,7 @@ DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 DisableDirPage=auto
 OutputDir={#Root}\dist
-OutputBaseFilename=StreamTube-{#AppVersion}-setup
+OutputBaseFilename=StreamTube-{#AppVersion}-windows-{#AppArch}-setup
 SetupIconFile={#Root}\assets\streamtube.ico
 UninstallDisplayIcon={app}\{#AppExe}
 UninstallDisplayName={#AppName}
@@ -35,8 +46,8 @@ LicenseFile={#Root}\LICENSE
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#ArchAllowed}
+ArchitecturesInstallIn64BitMode={#Arch64Bit}
 MinVersion=10.0
 CloseApplications=yes
 RestartApplications=no
