@@ -550,13 +550,39 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v5
 
+      - name: Cache Robolectric runtime JARs
+        if: ${{ inputs.run_tests != false }}
+        uses: actions/cache@v5
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: ${{ runner.os }}-robolectric-${{ hashFiles('Android/StreamTube-Android/gradle/libs.versions.toml', 'Android/StreamTube-Android/app/build.gradle.kts') }}
+          restore-keys: |
+            ${{ runner.os }}-robolectric-
+
       - name: Run Android unit tests
         if: ${{ inputs.run_tests != false }}
         timeout-minutes: 8
         working-directory: Android/StreamTube-Android
         run: |
           chmod +x gradlew
-          ./gradlew testDebugUnitTest --tests "com.streamtube.app.AppUpdaterTest" --tests "com.streamtube.app.LibraryDbTest" --tests "com.streamtube.app.LogicTest" --tests "com.streamtube.app.NewFeaturesTest" --tests "com.streamtube.app.AccountSyncTest" --tests "com.streamtube.app.LiveChatTest" --tests "com.streamtube.app.EndScreenTest" --tests "com.streamtube.app.LocaleParseTest" --tests "com.streamtube.app.RotationExitTest" --tests "com.streamtube.app.PlaybackLifecycleTest" --no-daemon --console=plain
+          test_cmd=(./gradlew testDebugUnitTest --tests "com.streamtube.app.AppUpdaterTest" --tests "com.streamtube.app.LibraryDbTest" --tests "com.streamtube.app.LogicTest" --tests "com.streamtube.app.NewFeaturesTest" --tests "com.streamtube.app.AccountSyncTest" --tests "com.streamtube.app.LiveChatTest" --tests "com.streamtube.app.EndScreenTest" --tests "com.streamtube.app.LocaleParseTest" --tests "com.streamtube.app.RotationExitTest" --tests "com.streamtube.app.PlaybackLifecycleTest" --no-daemon --console=plain)
+          log_file="${RUNNER_TEMP}/android-unit-tests.log"
+          for attempt in 1 2 3; do
+            set +e
+            "${test_cmd[@]}" 2>&1 | tee "$log_file"
+            rc=${PIPESTATUS[0]}
+            set -e
+            if [ "$rc" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 3 ] && grep -q "Failed to fetch maven artifact" "$log_file"; then
+              echo "::warning::Robolectric Maven Central fetch failed (attempt $attempt/3); cleaning partial downloads and retrying..."
+              find ~/.m2/repository/org/robolectric -name '*.tmp' -delete 2>/dev/null || true
+              sleep 5
+              continue
+            fi
+            exit "$rc"
+          done
 
       - name: Resolve Android version and release tag
         env:
