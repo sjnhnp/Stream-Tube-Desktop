@@ -31,6 +31,7 @@ pub enum PlayerEvent {
     /// average colour of the picture changed (ambient mode)
     Ambient,
     QueueChanged,
+    Feedback,
 }
 
 /// What a key (or a click on the video) just did, shown over the video the way
@@ -90,6 +91,9 @@ pub struct Player {
     pub volume: f64,
     pub muted: bool,
     pub speed: f64,
+    /// Frame rate of the file mpv plays, kept from the `container-fps` event so
+    /// the quality readout does not query mpv on every render.
+    fps: f64,
     keyboard_feedback: Option<(KeyboardFeedback, Task<()>)>,
     /// counts feedback shown, so each one starts its animation afresh
     feedback_serial: u64,
@@ -127,6 +131,9 @@ pub struct Player {
     /// black bars found in recent frames, for the "Auto" aspect mode
     pub auto_crop: super::aspect::AutoCrop,
     pub loop_video: bool,
+    /// A-B repeat: the start and end of the looped section, in seconds.
+    pub ab_a: Option<f64>,
+    pub ab_b: Option<f64>,
     pub loop_queue: bool,
     load_serial: u64,
     last_progress_save: f64,
@@ -144,7 +151,6 @@ pub struct Player {
     playback_timing: Option<(&'static str, Instant)>,
     recovering_picture: bool,
     pub channel_id: Option<String>,
-    pub last_activity: std::time::Instant,
     pub audio_track: Option<String>,
     /// "Stats for nerds" overlay
     pub show_stats: bool,
@@ -307,6 +313,7 @@ impl Player {
             volume: s.volume,
             muted: false,
             speed: s.default_speed,
+            fps: 0.0,
             boost: None,
             keyboard_feedback: None,
             feedback_serial: 0,
@@ -336,6 +343,8 @@ impl Player {
             ambient_tick: 0,
             auto_crop: Default::default(),
             loop_video: s.loop_video,
+            ab_a: None,
+            ab_b: None,
             loop_queue: false,
             load_serial: 0,
             history_report: None,
@@ -352,7 +361,6 @@ impl Player {
             playback_timing: None,
             recovering_picture: false,
             channel_id: None,
-            last_activity: std::time::Instant::now(),
             audio_track: None,
             show_stats: false,
         }
@@ -554,6 +562,7 @@ impl Player {
             Ok(m) => {
                 self.mpv = Some(m.clone());
                 self.engine_generation += 1;
+                self.apply_ab_loop();
                 let generation = self.engine_generation;
                 cx.spawn(async move |this, cx| {
                     use futures::StreamExt;
@@ -674,6 +683,8 @@ impl Player {
                 }
             }
             MpvEvent::FileLoaded => {
+                // one read per file: the property event keeps it current afterwards
+                self.fps = self.mpv.as_ref().and_then(|m| m.get_f64("container-fps")).unwrap_or(0.0);
                 if self.video.as_ref().is_some_and(|v| v.is_short) {
                     self.cache_time = 0.0;
                 }
@@ -777,6 +788,7 @@ impl Player {
                     }
                     ("speed", PropValue::Double(s)) => self.speed = s,
                     ("volume", PropValue::Double(v)) => self.volume = v,
+                    ("container-fps", PropValue::Double(f)) => self.fps = f,
                     // a SponsorBlock mute segment isn't the user muting: keep `muted` the
                     // user's own choice, or leaving the segment never unmutes (#322)
                     ("mute", PropValue::Flag(m)) if !self.muted_by_sb => self.muted = m,
@@ -1234,6 +1246,8 @@ impl Player {
         self.last_progress_save = 0.0;
         self.duration = video.duration_secs.unwrap_or(0) as f64;
         self.eof = false;
+        self.ab_a = None;
+        self.ab_b = None;
         self.segments.clear();
         self.skipped.clear();
         self.sb_prompt = None;
@@ -1251,6 +1265,7 @@ impl Player {
             cx.drop_image(old, None);
         }
         let _ = mpv.command(&["stop"]);
+        self.apply_ab_loop();
         // mpv can still redraw the stopped video's last picture (when the player moves to
         // another page's slot, say): hold it back until the new video's first picture
         self.hold_picture = Some(mpv.presented_frames());
@@ -1475,6 +1490,7 @@ impl Player {
         self.cache_time = 0.0;
         self.preloaded_until = 0.0;
         self.frame_progress = None;
+        self.fps = 0.0;
         self.set_playback_ready(false, cx);
         let (Some(mpv), Some(info)) = (self.mpv.clone(), self.streams.clone()) else { return };
         if let Some(("open", started)) = self.playback_timing {
@@ -1766,14 +1782,10 @@ impl Player {
     }
 
     pub fn available_qualities(&self) -> Vec<u32> {
-        let mut q: Vec<u32> = self
-            .streams
+        self.streams
             .as_ref()
-            .map(|s| s.video.iter().filter(|f| f.height > 0).map(streams::fmt_class).collect())
-            .unwrap_or_default();
-        q.sort_unstable_by(|a, b| b.cmp(a));
-        q.dedup();
-        q
+            .map(|s| quality_options(s).into_iter().map(|(q, _)| q).collect())
+            .unwrap_or_default()
     }
 
     pub fn audio_tracks(&self) -> Vec<String> {
@@ -1792,6 +1804,19 @@ impl Player {
             return 0;
         }
         streams::quality_class(self.video_size.0 as u32, self.video_size.1 as u32)
+    }
+
+    /// Frame rate mpv is playing, for the "60fps" quality readout.
+    pub fn current_fps(&self) -> f64 {
+        self.fps
+    }
+
+    /// Highest frame rate offered at a quality class, for the quality menu.
+    pub fn quality_fps(&self, q: u32) -> f64 {
+        self.streams
+            .as_ref()
+            .and_then(|s| quality_options(s).into_iter().find(|(class, _)| *class == q).map(|(_, fps)| fps))
+            .unwrap_or(0.0)
     }
 
     /// Playback details for the "Stats for nerds" overlay, read from mpv.
@@ -1993,6 +2018,7 @@ impl Player {
                 feedback
             }
         };
+        let hide_serial = self.feedback_serial;
         let shown = match feedback {
             // youtube.com's bezel animation lasts half a second
             KeyboardFeedback::Play | KeyboardFeedback::Pause | KeyboardFeedback::Mute(_) => 600,
@@ -2001,11 +2027,15 @@ impl Player {
         let hide = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(shown)).await;
             let _ = this.update(cx, |player, cx| {
-                player.keyboard_feedback = None;
-                cx.notify();
+                if player.feedback_serial == hide_serial {
+                    player.keyboard_feedback = None;
+                    cx.emit(PlayerEvent::Feedback);
+                    cx.notify();
+                }
             });
         });
         self.keyboard_feedback = Some((feedback, hide));
+        cx.emit(PlayerEvent::Feedback);
         cx.notify();
     }
 
@@ -2220,6 +2250,98 @@ impl Player {
         self.loop_video = l;
     }
 
+    /// A live stream has no fixed timeline to loop a section of.
+    pub fn is_live(&self) -> bool {
+        self.streams.as_ref().is_some_and(|s| s.is_live)
+            || self.video.as_ref().is_some_and(|v| v.is_live)
+    }
+
+    /// The A-B loop, once both points are set: `(start, end)` in seconds.
+    pub fn ab_loop(&self) -> Option<(f64, f64)> {
+        ab_range(self.ab_a, self.ab_b)
+    }
+
+    /// Sets the A point at the current position, or moves it there.
+    pub fn ab_mark_a(&mut self, cx: &mut Context<Self>) {
+        if self.is_live() {
+            toast(cx, translate("A-B repeat is not available on live streams"));
+            return;
+        }
+        let a = clamp_ab_point(self.time, self.duration);
+        self.ab_a = Some(a);
+        // A moved past B: keep A and ask for B again instead of looping backwards.
+        if self.ab_b.is_some_and(|b| ab_range(Some(a), Some(b)).is_none()) {
+            self.ab_b = None;
+        }
+        self.apply_ab_loop();
+        let a_label = crate::api::json::format_duration(a as u64);
+        if let Some(b) = self.ab_b {
+            let b_label = crate::api::json::format_duration(b as u64);
+            toast(cx, tf!("Repeating {0} to {1}", a_label, b_label));
+        } else {
+            toast(cx, tf!("A at {0}. Mark B to repeat.", a_label));
+        }
+        cx.notify();
+    }
+
+    /// Sets the B point at the current position and starts looping.
+    pub fn ab_mark_b(&mut self, cx: &mut Context<Self>) {
+        if self.is_live() {
+            toast(cx, translate("A-B repeat is not available on live streams"));
+            return;
+        }
+        let Some(a) = self.ab_a else {
+            toast(cx, translate("Mark A first"));
+            return;
+        };
+        let b = clamp_ab_point(self.time, self.duration);
+        if b - a < AB_MIN_LEN {
+            toast(cx, translate("B must come after A"));
+            return;
+        }
+        self.ab_b = Some(b);
+        self.apply_ab_loop();
+        toast(
+            cx,
+            tf!(
+                "Repeating {0} to {1}",
+                crate::api::json::format_duration(a as u64),
+                crate::api::json::format_duration(b as u64)
+            ),
+        );
+        cx.notify();
+    }
+
+    pub fn ab_clear(&mut self, cx: &mut Context<Self>) {
+        if self.ab_a.is_none() && self.ab_b.is_none() {
+            return;
+        }
+        self.ab_a = None;
+        self.ab_b = None;
+        self.apply_ab_loop();
+        toast(cx, translate("A-B repeat off"));
+        cx.notify();
+    }
+
+    /// Pushes the A-B points to mpv; mpv jumps from B back to A itself.
+    fn apply_ab_loop(&self) {
+        let Some(m) = &self.mpv else { return };
+        match (self.ab_a, self.ab_b) {
+            (Some(a), Some(b)) if b > a => {
+                m.set("ab-loop-a", &format!("{a:.3}"));
+                m.set("ab-loop-b", &format!("{b:.3}"));
+            }
+            (Some(a), _) => {
+                m.set("ab-loop-a", &format!("{a:.3}"));
+                m.set("ab-loop-b", "no");
+            }
+            _ => {
+                m.set("ab-loop-a", "no");
+                m.set("ab-loop-b", "no");
+            }
+        }
+    }
+
     pub fn frame_step(&mut self, forward: bool) {
         if let Some(m) = &self.mpv {
             let _ = m.command(&[if forward { "frame-step" } else { "frame-back-step" }]);
@@ -2260,9 +2382,13 @@ impl Player {
         if let Some(m) = &self.mpv {
             let _ = m.command(&["stop"]);
         }
+        self.ab_a = None;
+        self.ab_b = None;
+        self.apply_ab_loop();
         self.video = None;
         self.streams = None;
         self.loading = false;
+        self.fps = 0.0;
         self.autoplay_next = None;
         self.played_before.clear();
         self.reset_queue();
@@ -2752,6 +2878,83 @@ fn premature_eof(position: f64, duration: f64) -> bool {
         && duration - position > (duration * 0.02).clamp(1.0, 2.0)
 }
 
+/// Formats the quality menu can offer: adaptive video when the response has
+/// it, otherwise the muxed ones (yt-dlp or a response with no video-only
+/// tracks). Mixed lists stay on the adaptive formats, which is what playback
+/// picks whenever they exist.
+fn quality_formats(info: &StreamInfo) -> &[StreamFormat] {
+    if info.video.is_empty() { &info.muxed } else { &info.video }
+}
+
+/// One (class, highest frame rate) entry per resolution, best first.
+fn quality_options(info: &StreamInfo) -> Vec<(u32, f64)> {
+    let mut options: Vec<(u32, f64)> = Vec::new();
+    for f in quality_formats(info).iter().filter(|f| f.height > 0) {
+        let class = streams::fmt_class(f);
+        match options.iter_mut().find(|(q, _)| *q == class) {
+            Some((_, fps)) => *fps = fps.max(f.fps as f64),
+            None => options.push((class, f.fps as f64)),
+        }
+    }
+    options.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    options
+}
+
+#[cfg(test)]
+mod quality_options_tests {
+    use super::{quality_formats, quality_options};
+    use crate::api::types::{StreamFormat, StreamInfo};
+
+    fn fmt(height: u32, fps: u32) -> StreamFormat {
+        StreamFormat { height, width: height * 16 / 9, fps, ..Default::default() }
+    }
+
+    #[test]
+    fn adaptive_formats_fill_the_menu_and_win_over_muxed() {
+        let info = StreamInfo {
+            video: vec![fmt(1080, 60), fmt(720, 30), fmt(1080, 30)],
+            muxed: vec![fmt(360, 30)],
+            ..Default::default()
+        };
+        assert_eq!(quality_formats(&info).len(), 3);
+        assert_eq!(quality_formats(&info)[0].height, 1080);
+        assert_eq!(quality_options(&info), vec![(1080, 60.0), (720, 30.0)]);
+    }
+
+    #[test]
+    fn muxed_formats_fill_the_menu_without_adaptive_video() {
+        let info = StreamInfo { muxed: vec![fmt(720, 30), fmt(1080, 60), fmt(1080, 30)], ..Default::default() };
+        assert_eq!(quality_formats(&info).len(), 3);
+        assert_eq!(quality_formats(&info)[0].height, 720);
+        assert_eq!(quality_options(&info), vec![(1080, 60.0), (720, 30.0)]);
+    }
+
+    #[test]
+    fn an_empty_response_offers_nothing() {
+        assert!(quality_options(&StreamInfo::default()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod ab_repeat_tests {
+    #[::core::prelude::v1::test]
+    fn clamps_points_to_the_video() {
+        assert_eq!(super::clamp_ab_point(-1.0, 60.0), 0.0);
+        assert_eq!(super::clamp_ab_point(75.0, 60.0), 60.0);
+        assert_eq!(super::clamp_ab_point(12.0, 0.0), 12.0);
+        assert_eq!(super::clamp_ab_point(-2.0, 0.0), 0.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn needs_both_points_and_a_usable_section() {
+        assert_eq!(super::ab_range(None, Some(4.0)), None);
+        assert_eq!(super::ab_range(Some(2.0), None), None);
+        assert_eq!(super::ab_range(Some(2.0), Some(2.2)), None);
+        assert_eq!(super::ab_range(Some(2.0), Some(1.0)), None);
+        assert_eq!(super::ab_range(Some(2.0), Some(2.5)), Some((2.0, 2.5)));
+    }
+}
+
 #[cfg(test)]
 mod playback_end_tests {
     #[::core::prelude::v1::test]
@@ -2836,6 +3039,27 @@ fn clamp_seek(t: f64, duration: f64) -> f64 {
         t.clamp(0.0, (duration - 0.1).max(0.0))
     } else {
         t.max(0.0)
+    }
+}
+
+/// Shortest section A-B repeat accepts: a shorter one would retrigger the seek
+/// constantly and sound like a stutter.
+const AB_MIN_LEN: f64 = 0.5;
+
+/// Keeps an A-B point inside the video, or at a non-negative time while the
+/// duration isn't known yet (live streams and the first moments of a load).
+fn clamp_ab_point(t: f64, duration: f64) -> f64 {
+    if duration > 0.0 {
+        t.clamp(0.0, duration)
+    } else {
+        t.max(0.0)
+    }
+}
+
+fn ab_range(a: Option<f64>, b: Option<f64>) -> Option<(f64, f64)> {
+    match (a, b) {
+        (Some(a), Some(b)) if b - a >= AB_MIN_LEN => Some((a, b)),
+        _ => None,
     }
 }
 

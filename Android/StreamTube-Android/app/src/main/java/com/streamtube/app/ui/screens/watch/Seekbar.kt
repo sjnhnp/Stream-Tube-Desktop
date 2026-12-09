@@ -50,6 +50,8 @@ import com.streamtube.app.data.model.StoryboardSet
 import com.streamtube.app.data.services.Segment
 import com.streamtube.app.util.Format
 
+internal val SeekbarHeight = 36.dp
+
 /**
  * The seek bar: played and buffered ranges, chapter gaps, SponsorBlock segments in their
  * category colors, and a thumb that grows while dragging.
@@ -77,7 +79,7 @@ fun Seekbar(
     Canvas(
         modifier
             .fillMaxWidth()
-            .height(36.dp)
+            .height(SeekbarHeight)
             .pointerInput(Unit) {
                 detectTapGestures { o -> onSeek((o.x / size.width * latestDur).toLong().coerceIn(0, latestDur)) }
             }
