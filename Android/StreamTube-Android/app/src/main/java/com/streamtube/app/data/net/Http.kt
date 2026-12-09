@@ -86,9 +86,18 @@ object Http {
     /** Client for media and downloads: same network options, longer timeouts, no cache. */
     val mediaClient: OkHttpClient get() = mediaClientLazy.value
 
-    /** Drops pooled connections so changed proxy / IPv4 settings apply immediately. */
+    /**
+     * Drops pooled connections on OkHttp's background executor so changed proxy / IPv4 settings
+     * apply immediately without closing TLS sockets on the main thread (NetworkOnMainThreadException).
+     */
     fun evictConnections() {
-        if (clientLazy.isInitialized()) clientLazy.value.connectionPool.evictAll()
-        if (mediaClientLazy.isInitialized()) mediaClientLazy.value.connectionPool.evictAll()
+        if (clientLazy.isInitialized()) {
+            val c = clientLazy.value
+            runCatching { c.dispatcher.executorService.execute { runCatching { c.connectionPool.evictAll() } } }
+        }
+        if (mediaClientLazy.isInitialized()) {
+            val m = mediaClientLazy.value
+            runCatching { m.dispatcher.executorService.execute { runCatching { m.connectionPool.evictAll() } } }
+        }
     }
 }
