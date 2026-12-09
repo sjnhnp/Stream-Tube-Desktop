@@ -241,9 +241,9 @@ fun StreamTubeRoot(container: AppContainer, hooks: ActivityHooks, links: Flow<St
         LaunchedEffect(orientation) {
             val changed = prevOrientation != orientation
             prevOrientation = orientation
-            if (changed && orientation == Configuration.ORIENTATION_LANDSCAPE && hasPlayer && sheet.progress.value > 0.5f && settings.rotateToFullscreen && !sheet.fullscreen) {
+            if (changed && orientation == Configuration.ORIENTATION_LANDSCAPE && !hooks.isInPictureInPicture && hasPlayer && sheet.progress.value > 0.5f && settings.rotateToFullscreen && !sheet.fullscreen) {
                 sheet.fullscreen = true; autoFullscreen = true
-            } else if (changed && orientation == Configuration.ORIENTATION_PORTRAIT && sheet.fullscreen && autoFullscreen && !portraitVideo) {
+            } else if (changed && orientation == Configuration.ORIENTATION_PORTRAIT && !hooks.isInPictureInPicture && sheet.fullscreen && autoFullscreen && !portraitVideo) {
                 sheet.fullscreen = false; autoFullscreen = false
             }
         }

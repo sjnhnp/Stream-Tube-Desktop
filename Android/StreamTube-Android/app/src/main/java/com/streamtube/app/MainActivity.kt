@@ -253,8 +253,9 @@ class MainActivity : ComponentActivity(), ActivityHooks {
             container.player.onPipDismissed()
         } else {
             // Wait for onResume (expansion) vs onStop/onDestroy (OEMs delivering PiP change before onStop).
+            // Mark PiP exiting immediately so a racing onTaskRemoved still sees the PiP grace window.
             pipExitPendingResume = true
-            container.player.inPictureInPicture = false
+            container.player.onPipExiting()
         }
         updateKeepScreenOn()
     }
@@ -304,7 +305,10 @@ class MainActivity : ComponentActivity(), ActivityHooks {
 
     override fun onResume() {
         super.onResume()
-        pipExitPendingResume = false
+        if (pipExitPendingResume) {
+            pipExitPendingResume = false
+            if (container.isPlayerInitialized()) container.player.onPipExpanded()
+        }
         if (fullscreen) exitListener?.enable()
     }
 

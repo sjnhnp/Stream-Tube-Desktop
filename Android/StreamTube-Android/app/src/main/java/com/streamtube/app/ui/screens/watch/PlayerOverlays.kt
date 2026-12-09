@@ -70,6 +70,7 @@ fun EndScreenOverlay(cards: List<EndScreenElement>, positionMs: Long, videoAspec
     val showing = cards.filter { positionMs in it.startMs..it.endMs }
     if (showing.isEmpty()) return
     BoxWithConstraints(modifier.fillMaxSize()) {
+        if (maxWidth <= 0.dp || maxHeight <= 0.dp) return@BoxWithConstraints
         // The picture is fitted inside the player, letterboxed or pillarboxed.
         val a = videoAspect.coerceIn(0.5f, 2.5f)
         val boxAspect = maxWidth / maxHeight

@@ -1,7 +1,10 @@
 package com.streamtube.app
 
+import androidx.compose.ui.unit.dp
 import com.streamtube.app.player.PlaybackService
 import com.streamtube.app.player.PlayerManager
+import com.streamtube.app.ui.screens.watch.computeExpandedVideoHeight
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -103,5 +106,44 @@ class PlaybackLifecycleTest {
         assertTrue(PlayerManager.isWithinPipDismissWindow(t0, t0 + PlayerManager.PIP_DISMISS_GRACE_MS))
         assertFalse(PlayerManager.isWithinPipDismissWindow(t0, t0 + PlayerManager.PIP_DISMISS_GRACE_MS + 1L))
         assertFalse(PlayerManager.isWithinPipDismissWindow(t0, t0 - 1L))
+    }
+
+    @Test fun expandedVideoHeightDoesNotCrashOnAndroid17PipExitFrame() {
+        // Exact Pixel 8 Pro Android 17 PiP exit frame (562x316 px @ density 2.25):
+        // Previously crashed with: Cannot coerce value to an empty range: maximum 84.26667.dp is less than minimum 140.5.dp.
+        val fullW = (562f / 2.25f).dp
+        val fullH = (316f / 2.25f).dp
+        val h = computeExpandedVideoHeight(
+            fullH = fullH,
+            videoWExpanded = fullW,
+            aspect = 16f / 9f,
+            fullscreen = false,
+            wide = false,
+        )
+        assertEquals(84.26667f, h.value, 0.01f)
+    }
+
+    @Test fun expandedVideoHeightHandlesPortraitLandscapeCarAndZeroBounds() {
+        // Standard portrait phone (411x891 dp): 16:9 stays 16:9, 21:9 clamps to 16:9 min, 9:16 caps at 60% height.
+        val h16x9 = computeExpandedVideoHeight(891.dp, 411.dp, 16f / 9f, fullscreen = false, wide = false)
+        assertEquals(411f * 9f / 16f, h16x9.value, 0.01f)
+        val h21x9 = computeExpandedVideoHeight(891.dp, 411.dp, 21f / 9f, fullscreen = false, wide = false)
+        assertEquals(411f * 9f / 16f, h21x9.value, 0.01f)
+        val h9x16 = computeExpandedVideoHeight(891.dp, 411.dp, 9f / 16f, fullscreen = false, wide = false)
+        assertEquals(891f * 0.6f, h9x16.value, 0.01f)
+
+        // Compact landscape car / split-screen window (680x400 dp, wide=false): caps safely at 60% height.
+        val hCompact = computeExpandedVideoHeight(400.dp, 680.dp, 16f / 9f, fullscreen = false, wide = false)
+        assertEquals(240f, hCompact.value, 0.01f)
+
+        // Wide tablet and fullscreen paths.
+        val hWide = computeExpandedVideoHeight(600.dp, 500.dp, 16f / 9f, fullscreen = false, wide = true)
+        assertEquals(500f * 9f / 16f, hWide.value, 0.01f)
+        val hFull = computeExpandedVideoHeight(400.dp, 800.dp, 16f / 9f, fullscreen = true, wide = false)
+        assertEquals(400f, hFull.value, 0.01f)
+
+        // Zero / negative transient bounds never throw.
+        assertEquals(0f, computeExpandedVideoHeight(0.dp, 0.dp, 16f / 9f, fullscreen = false, wide = false).value, 0.001f)
+        assertEquals(0f, computeExpandedVideoHeight((-10).dp, 200.dp, 0f, fullscreen = false, wide = false).value, 0.001f)
     }
 }

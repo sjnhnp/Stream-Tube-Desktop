@@ -498,7 +498,8 @@ fun PlayerControls(
             val frac = (ms.toFloat() / progress.durationMs.coerceAtLeast(1)).coerceIn(0f, 1f)
             BoxWithConstraints(Modifier.fillMaxSize()) {
                 val previewW = 170.dp
-                val x = (maxWidth * frac - previewW / 2).coerceIn(8.dp, maxWidth - previewW - 8.dp)
+                val maxX = (maxWidth - previewW - 8.dp).coerceAtLeast(8.dp)
+                val x = (maxWidth * frac - previewW / 2).coerceIn(8.dp, maxX)
                 ScrubPreview(
                     ms, progress.durationMs, state.details?.storyboards.orEmpty(), state.details?.chapters.orEmpty(),
                     showThumbnail = settings.seekbarThumbnails,

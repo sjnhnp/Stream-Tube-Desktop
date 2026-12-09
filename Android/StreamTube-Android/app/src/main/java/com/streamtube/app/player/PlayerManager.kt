@@ -218,6 +218,21 @@ class PlayerManager(
     }
 
     /**
+     * Called when leaving PiP while the activity is still STARTED so a racing
+     * [PlaybackService.onTaskRemoved] still recognizes a PiP dismissal before `onStop` arrives.
+     * Cleared by [onPipExpanded] if the activity resumes back into the foreground instead.
+     */
+    fun onPipExiting(nowMs: Long = SystemClock.elapsedRealtime()) {
+        lastPipDismissAtMs = nowMs
+        inPictureInPicture = false
+    }
+
+    /** Clears pending PiP-exit grace once the activity resumes back into the foreground. */
+    fun onPipExpanded() {
+        lastPipDismissAtMs = 0L
+    }
+
+    /**
      * Called by the activity when the user closes the PiP window (X / drag-to-dismiss).
      * Records the dismissal timestamp so [PlaybackService.onTaskRemoved] can distinguish
      * a PiP dismissal from swiping the app away from Recents and keep notification controls alive.
@@ -484,7 +499,7 @@ class PlayerManager(
     }
 
     fun seekBy(deltaMs: Long) {
-        val dur = player.duration.takeIf { it != C.TIME_UNSET } ?: Long.MAX_VALUE
+        val dur = player.duration.takeIf { it != C.TIME_UNSET && it >= 0L } ?: Long.MAX_VALUE
         seekTo((player.currentPosition + deltaMs).coerceIn(0, dur))
     }
 

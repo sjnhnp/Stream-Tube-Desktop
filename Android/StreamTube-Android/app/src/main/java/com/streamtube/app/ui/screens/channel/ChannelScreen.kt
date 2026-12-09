@@ -269,7 +269,7 @@ fun ChannelScreen(url: String, name: String?) {
                             Tab(pagerState.currentPage == i, onClick = { scope.launch { pagerState.animateScrollToPage(i) } }, text = { Text(t.name) })
                         }
                     }
-                    HorizontalPager(pagerState, Modifier.height(full - with(density) { tabsHeight.toDp() }), beyondViewportPageCount = 0) { page ->
+                    HorizontalPager(pagerState, Modifier.height((full - with(density) { tabsHeight.toDp() }).coerceAtLeast(0.dp)), beyondViewportPageCount = 0) { page ->
                         val tab = tabs[page]
                         when {
                             tab.name == "About" -> AboutTab(d)

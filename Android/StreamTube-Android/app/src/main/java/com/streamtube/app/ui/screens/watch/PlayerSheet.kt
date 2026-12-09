@@ -191,18 +191,21 @@ fun PlayerSheet(
         val wide = !sheet.fullscreen && fullW > 700.dp
         val videoWExpanded = if (sheet.fullscreen) fullW else if (wide) fullW * 0.62f else fullW
         val aspect = state.aspectRatio.coerceIn(0.5f, 2.5f)
-        val videoHExpanded = when {
-            sheet.fullscreen -> fullH
-            wide -> (videoWExpanded / 16f * 9f).coerceAtMost(fullH * 0.62f)
-            else -> (videoWExpanded / aspect).coerceIn(videoWExpanded * 9f / 16f, fullH * 0.6f)
-        }
+        val videoHExpanded = computeExpandedVideoHeight(
+            fullH = fullH,
+            videoWExpanded = videoWExpanded,
+            aspect = aspect,
+            fullscreen = sheet.fullscreen,
+            wide = wide,
+        )
         // "youtube": the floating window of YouTube's app; else the classic bar docked above the tabs.
         val floating = settings.miniPlayerStyle == "youtube"
         val miniH = 64.dp
         val miniW = miniH * 16f / 9f
         // Floating window: a 16:9 video the user can move, pinch to resize and tuck into an edge.
         val floatMargin = 10.dp
-        val floatW = (fullW * sheet.floatScale).coerceIn(150.dp, (fullW - floatMargin * 2).coerceAtLeast(150.dp))
+        val floatMaxW = (fullW - floatMargin * 2).coerceAtLeast(150.dp)
+        val floatW = (fullW * sheet.floatScale).coerceIn(150.dp, floatMaxW)
         val floatH = floatW * 9f / 16f
         val floatMinY = statusTop + floatMargin
         val floatMaxY = (fullH - bottomBarHeight - floatH - floatMargin).coerceAtLeast(floatMinY)
@@ -330,9 +333,9 @@ fun PlayerSheet(
                             if (travel.getDistance() > viewConfiguration.touchSlop || zoom != 1f) moved = true
                         }
                         if (moved) {
-                            val oldW = with(density) { (fullW * sheet.floatScale).coerceIn(150.dp, fullW - floatMargin * 2).toPx() }
+                            val oldW = with(density) { (fullW * sheet.floatScale).coerceIn(150.dp, floatMaxW).toPx() }
                             if (zoom != 1f) sheet.floatScale = (sheet.floatScale * zoom).coerceIn(0.38f, 0.9f)
-                            val newW = with(density) { (fullW * sheet.floatScale).coerceIn(150.dp, fullW - floatMargin * 2).toPx() }
+                            val newW = with(density) { (fullW * sheet.floatScale).coerceIn(150.dp, floatMaxW).toPx() }
                             val x0 = if (sheet.floatX.isNaN()) fullWPx - oldW - marginPx else sheet.floatX
                             val y0 = if (sheet.floatY.isNaN()) maxYPx else sheet.floatY
                             sheet.floatX = x0 + pan.x - (newW - oldW) / 2f
@@ -360,10 +363,10 @@ fun PlayerSheet(
             // Details below the video (or beside it on wide screens).
             if (p > 0.01f && !sheet.fullscreen) {
                 if (wide) {
-                    Box(Modifier.offset(x = videoWExpanded).width(fullW - videoWExpanded).fillMaxHeight().padding(top = topPad).graphicsLayer { alpha = detailAlpha }) {
+                    Box(Modifier.offset(x = videoWExpanded).width((fullW - videoWExpanded).coerceAtLeast(0.dp)).fillMaxHeight().padding(top = topPad).graphicsLayer { alpha = detailAlpha }) {
                         WatchDetails(manager, state, vm, onPanel = { sheet.panel = it }, onDownload = onDownload, onSave = onSave)
                     }
-                    Box(Modifier.offset(y = topPad + videoH).width(videoWExpanded).height(fullH - topPad - videoH).graphicsLayer { alpha = detailAlpha }) {
+                    Box(Modifier.offset(y = topPad + videoH).width(videoWExpanded).height((fullH - topPad - videoH).coerceAtLeast(0.dp)).graphicsLayer { alpha = detailAlpha }) {
                         val panel = sheet.panel ?: when {
                             settings.hideComments -> null
                             state.details?.isLive == true -> WatchPanel.LiveChat
@@ -372,7 +375,7 @@ fun PlayerSheet(
                         if (panel != null) PanelContent(panel, manager, state, vm, onLink, closable = sheet.panel != null) { sheet.panel = null }
                     }
                 } else {
-                    Box(Modifier.offset(y = videoY + videoH).fillMaxWidth().height(fullH - videoY - videoH).graphicsLayer { alpha = detailAlpha }) {
+                    Box(Modifier.offset(y = videoY + videoH).fillMaxWidth().height((fullH - videoY - videoH).coerceAtLeast(0.dp)).graphicsLayer { alpha = detailAlpha }) {
                         WatchDetails(manager, state, vm, onPanel = { sheet.panel = it }, onDownload = onDownload, onSave = onSave)
                         AnimatedVisibility(
                             sheet.panel != null, enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut(),
@@ -387,7 +390,8 @@ fun PlayerSheet(
             // Video.
             // In fullscreen a side panel (comments, chapters, chat) takes the right of the screen and the
             // picture moves into the space left of it, whole, like YouTube's.
-            val panelW = (fullW * 0.42f).coerceIn(300.dp, 440.dp)
+            val safeFullW = fullW.coerceAtLeast(0.dp)
+            val panelW = (safeFullW * 0.42f).coerceIn(300.dp.coerceAtMost(safeFullW), 440.dp.coerceAtMost(safeFullW))
             val sideW by androidx.compose.animation.core.animateDpAsState(if (sheet.fullscreen && sheet.panel != null) panelW else 0.dp, label = "sidePanel")
             var moreVideos by remember { mutableStateOf(false) }
             LaunchedEffect(sheet.fullscreen, current.id) { moreVideos = false }
@@ -609,6 +613,32 @@ private fun FloatingOverlay(manager: PlayerManager, playing: Boolean, controls: 
         }
         val frac = if (progress.durationMs > 0) progress.positionMs.toFloat() / progress.durationMs else 0f
         Box(Modifier.align(Alignment.BottomStart).fillMaxWidth(frac.coerceIn(0f, 1f)).height(2.5.dp).background(Color(0xFFFF0033)))
+    }
+}
+
+/**
+ * Computes the expanded video container height safely for all window geometries, including
+ * transient compact/landscape frames during Android 17 PiP exit, split-screen, and small car displays
+ * where `fullH * 0.6f` can be smaller than the 16:9 width-derived height `videoWExpanded * 9 / 16`.
+ */
+internal fun computeExpandedVideoHeight(
+    fullH: Dp,
+    videoWExpanded: Dp,
+    aspect: Float,
+    fullscreen: Boolean,
+    wide: Boolean,
+): Dp {
+    val safeFullH = fullH.coerceAtLeast(0.dp)
+    val safeVideoW = videoWExpanded.coerceAtLeast(0.dp)
+    val safeAspect = aspect.coerceIn(0.5f, 2.5f)
+    return when {
+        fullscreen -> safeFullH
+        wide -> (safeVideoW / 16f * 9f).coerceAtMost(safeFullH * 0.62f)
+        else -> {
+            val maxH = safeFullH * 0.6f
+            val minH = (safeVideoW * 9f / 16f).coerceAtMost(maxH)
+            (safeVideoW / safeAspect).coerceIn(minH, maxH)
+        }
     }
 }
 
