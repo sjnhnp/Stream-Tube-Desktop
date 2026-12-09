@@ -22,7 +22,9 @@ class PlaybackService : MediaSessionService() {
         val forwarding = QueuePlayer(manager.player, manager)
         val open = PendingIntent.getActivity(
             this, 0,
-            Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP).putExtra(MainActivity.EXTRA_OPEN_PLAYER, true),
+            Intent(this, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(MainActivity.EXTRA_OPEN_PLAYER, true),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         session = MediaSession.Builder(this, forwarding).setSessionActivity(open).build()
@@ -32,10 +34,18 @@ class PlaybackService : MediaSessionService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         val container = (application as StreamTubeApp).container
+        val manager = if (container.isPlayerInitialized()) container.player else null
         val p = session?.player
-        if (p == null || !p.playWhenReady || p.mediaItemCount == 0 || !container.settings.current.backgroundPlay) {
-            p?.pause()
-            stopSelf()
+        val backgroundPlay = container.settings.current.backgroundPlay
+        val hasMedia = p != null && (p.mediaItemCount > 0 || manager?.state?.value?.current != null)
+        val fromPipDismiss = manager != null && (manager.inPictureInPicture || manager.wasPipRecentlyDismissed())
+        if (shouldStopOnTaskRemoved(hasMedia, p?.playWhenReady == true, backgroundPlay, fromPipDismiss)) {
+            container.releaseMediaSession()
+            pauseAllPlayersAndStopSelf()
+        } else if (fromPipDismiss && !backgroundPlay && p != null && p.playWhenReady) {
+            // If onTaskRemoved arrived before MainActivity's PiP dismiss callback, still honor
+            // backgroundPlay=false by pausing while keeping the media session notification alive.
+            p.pause()
         }
     }
 
@@ -43,6 +53,26 @@ class PlaybackService : MediaSessionService() {
         session?.run { release() }
         session = null
         super.onDestroy()
+    }
+
+    companion object {
+        /**
+         * Decides whether [PlaybackService] should tear down when Android removes a task.
+         * Closing a PiP window removes the pinned task too: keep the service (and notification
+         * playback controls) alive whenever media is loaded, matching native YouTube behavior.
+         * Swiping the app away from Recents still stops the service unless background playback
+         * is actively running.
+         */
+        internal fun shouldStopOnTaskRemoved(
+            hasMedia: Boolean,
+            playWhenReady: Boolean,
+            backgroundPlay: Boolean,
+            fromPipDismiss: Boolean,
+        ): Boolean {
+            if (!hasMedia) return true
+            if (fromPipDismiss) return false
+            return !playWhenReady || !backgroundPlay
+        }
     }
 }
 

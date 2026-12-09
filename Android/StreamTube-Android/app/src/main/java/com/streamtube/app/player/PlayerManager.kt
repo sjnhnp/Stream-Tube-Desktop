@@ -3,6 +3,7 @@ package com.streamtube.app.player
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.os.SystemClock
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
@@ -147,8 +148,14 @@ class PlayerManager(
     @Volatile var inPictureInPicture = false
         set(value) {
             field = value
-            if (value) restoreVideoIfSuspended()
+            if (value) {
+                lastPipDismissAtMs = 0L
+                restoreVideoIfSuspended()
+            }
         }
+
+    /** Monotonic timestamp of the latest PiP window dismissal (X / swipe-down), 0 when none. */
+    @Volatile private var lastPipDismissAtMs = 0L
 
     private var loadJob: Job? = null
     private var tickJob: Job? = null
@@ -204,27 +211,52 @@ class PlayerManager(
             }
 
             override fun onStop(owner: LifecycleOwner) {
-                savePosition()
-                val s = settings.current
-                if (!inPictureInPicture && !s.backgroundPlay && player.isPlaying) {
-                    player.pause()
-                } else if (!inPictureInPicture && s.backgroundPlay && !_state.value.audioOnly) {
-                    suspendVideoJob?.cancel()
-                    val delaySec = s.bgVideoSuspendSec
-                    when {
-                        delaySec < 0 -> Unit // Never stop video decoding in background
-                        delaySec == 0 -> suspendVideoInBackground()
-                        else -> suspendVideoJob = scope.launch {
-                            delay(delaySec * 1000L)
-                            if (!inPictureInPicture && settings.current.backgroundPlay && !_state.value.audioOnly) {
-                                suspendVideoInBackground()
-                            }
-                        }
-                    }
-                }
+                handleEnteredBackground()
             }
         })
         applyTrackPreferences()
+    }
+
+    /**
+     * Called by the activity when the user closes the PiP window (X / drag-to-dismiss).
+     * Records the dismissal timestamp so [PlaybackService.onTaskRemoved] can distinguish
+     * a PiP dismissal from swiping the app away from Recents and keep notification controls alive.
+     */
+    fun onPipDismissed(nowMs: Long = SystemClock.elapsedRealtime()) {
+        lastPipDismissAtMs = nowMs
+        inPictureInPicture = false
+        handleEnteredBackground()
+    }
+
+    fun wasPipRecentlyDismissed(
+        nowMs: Long = SystemClock.elapsedRealtime(),
+        windowMs: Long = PIP_DISMISS_GRACE_MS,
+    ): Boolean = isWithinPipDismissWindow(lastPipDismissAtMs, nowMs, windowMs)
+
+    /** Ensures suspended background video is restored as soon as an Activity returns to foreground. */
+    fun onForeground() {
+        restoreVideoIfSuspended()
+    }
+
+    private fun handleEnteredBackground() {
+        savePosition()
+        val s = settings.current
+        if (!inPictureInPicture && !s.backgroundPlay && (player.isPlaying || player.playWhenReady)) {
+            player.pause()
+        } else if (!inPictureInPicture && s.backgroundPlay && !_state.value.audioOnly) {
+            if (videoSuspendedInBackground || suspendVideoJob?.isActive == true) return
+            val delaySec = s.bgVideoSuspendSec
+            when {
+                delaySec < 0 -> Unit // Never stop video decoding in background
+                delaySec == 0 -> suspendVideoInBackground()
+                else -> suspendVideoJob = scope.launch {
+                    delay(delaySec * 1000L)
+                    if (!inPictureInPicture && settings.current.backgroundPlay && !_state.value.audioOnly) {
+                        suspendVideoInBackground()
+                    }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------ loading
@@ -794,5 +826,15 @@ class PlayerManager(
         if (pos <= 0 && !finished) return
         lastSavedAt = System.currentTimeMillis()
         scope.launch { library.savePosition(d.id, pos) }
+    }
+
+    companion object {
+        internal const val PIP_DISMISS_GRACE_MS = 3_000L
+
+        internal fun isWithinPipDismissWindow(
+            dismissedAtMs: Long,
+            nowMs: Long,
+            windowMs: Long = PIP_DISMISS_GRACE_MS,
+        ): Boolean = dismissedAtMs > 0L && nowMs >= dismissedAtMs && (nowMs - dismissedAtMs) <= windowMs
     }
 }

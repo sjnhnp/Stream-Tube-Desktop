@@ -1,6 +1,10 @@
 package com.streamtube.app
 
+import android.content.ComponentName
 import android.content.Context
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import com.google.common.util.concurrent.ListenableFuture
 import com.streamtube.app.data.FeedRepository
 import com.streamtube.app.data.LibraryRepository
 import com.streamtube.app.data.YouTubeRepository
@@ -12,6 +16,7 @@ import com.streamtube.app.data.services.DeArrow
 import com.streamtube.app.data.services.ReturnYouTubeDislike
 import com.streamtube.app.data.services.SponsorBlock
 import com.streamtube.app.download.DownloadRepository
+import com.streamtube.app.player.PlaybackService
 import com.streamtube.app.player.PlayerManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -35,6 +40,43 @@ class AppContainer(val context: Context) {
     private val playerLazy = lazy { PlayerManager(context, scope, youtube, library, settings, sponsorBlock) }
     val player: PlayerManager get() = playerLazy.value
     fun isPlayerInitialized(): Boolean = playerLazy.isInitialized()
+
+    /**
+     * Application-scoped MediaController binding to [PlaybackService].
+     * Kept on [AppContainer] rather than [MainActivity] so closing a PiP window
+     * (which destroys the Activity) does not unbind and tear down the media session
+     * or dismiss the notification playback controls.
+     */
+    private var controllerFuture: ListenableFuture<MediaController>? = null
+
+    fun ensureMediaSession() {
+        val existing = controllerFuture
+        if (existing != null) {
+            if (!existing.isDone) return
+            val connected = runCatching { existing.get().isConnected }.getOrDefault(false)
+            if (connected) return
+            MediaController.releaseFuture(existing)
+            controllerFuture = null
+        }
+        val appContext = context.applicationContext
+        val token = SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java))
+        lateinit var future: ListenableFuture<MediaController>
+        future = MediaController.Builder(appContext, token)
+            .setListener(object : MediaController.Listener {
+                override fun onDisconnected(controller: MediaController) {
+                    if (controllerFuture === future) {
+                        controllerFuture = null
+                    }
+                }
+            })
+            .buildAsync()
+        controllerFuture = future
+    }
+
+    fun releaseMediaSession() {
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+        controllerFuture = null
+    }
 
     fun clearMemoryCaches() {
         youtube.clearCaches()

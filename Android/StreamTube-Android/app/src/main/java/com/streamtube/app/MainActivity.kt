@@ -4,7 +4,6 @@ import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
 import android.content.BroadcastReceiver
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -26,25 +25,27 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.Player
-import androidx.media3.session.MediaController
-import androidx.media3.session.SessionToken
-import com.google.common.util.concurrent.ListenableFuture
-import com.streamtube.app.player.PlaybackService
 import com.streamtube.app.ui.ActivityHooks
 import com.streamtube.app.ui.RotationExit
 import com.streamtube.app.ui.StreamTubeRoot
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity(), ActivityHooks {
     private val container get() = (application as StreamTubeApp).container
     private val links = MutableSharedFlow<String>(replay = 1, extraBufferCapacity = 4)
-    private val openPlayer = MutableSharedFlow<Unit>(extraBufferCapacity = 2)
-    private val openDownloads = MutableSharedFlow<Unit>(extraBufferCapacity = 2)
+    private val openPlayerChannel = Channel<Unit>(Channel.BUFFERED)
+    private val openDownloadsChannel = Channel<Unit>(Channel.BUFFERED)
+    private val openPlayer = openPlayerChannel.receiveAsFlow()
+    private val openDownloads = openDownloadsChannel.receiveAsFlow()
     private var pip by mutableStateOf(false)
-    private var controllerFuture: ListenableFuture<MediaController>? = null
+    /** Tracks PiP exit until onResume confirms expansion vs onStop/onDestroy confirming dismissal. */
+    private var pipExitPendingResume = false
     private var orientationListener: OrientationEventListener? = null
     /** Watches for the device turned upright while a landscape video is fullscreen (#488). */
     private var exitListener: OrientationEventListener? = null
@@ -107,16 +108,14 @@ class MainActivity : ComponentActivity(), ActivityHooks {
             else -> null
         }
         if (!link.isNullOrBlank()) lifecycleScope.launch { links.emit(link) }
-        if (intent.getBooleanExtra(EXTRA_OPEN_PLAYER, false)) lifecycleScope.launch { openPlayer.emit(Unit) }
-        if (intent.getBooleanExtra(EXTRA_OPEN_DOWNLOADS, false)) lifecycleScope.launch { openDownloads.emit(Unit) }
+        if (intent.getBooleanExtra(EXTRA_OPEN_PLAYER, false)) openPlayerChannel.trySend(Unit)
+        if (intent.getBooleanExtra(EXTRA_OPEN_DOWNLOADS, false)) openDownloadsChannel.trySend(Unit)
     }
 
     // ------------------------------------------------------------ media session
 
     override fun ensureMediaSession() {
-        if (controllerFuture != null) return
-        val token = SessionToken(this, ComponentName(this, PlaybackService::class.java))
-        controllerFuture = MediaController.Builder(this, token).buildAsync()
+        container.ensureMediaSession()
     }
 
     // --------------------------------------------------------------- fullscreen
@@ -244,7 +243,19 @@ class MainActivity : ComponentActivity(), ActivityHooks {
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         pip = isInPictureInPictureMode
-        container.player.inPictureInPicture = isInPictureInPictureMode
+        if (isInPictureInPictureMode) {
+            pipExitPendingResume = false
+            container.player.inPictureInPicture = true
+        } else if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || isFinishing) {
+            // Standard Android 8-16 PiP dismiss path (X / drag-to-dismiss): Activity is already
+            // stopped or finishing rather than expanding back to foreground.
+            pipExitPendingResume = false
+            container.player.onPipDismissed()
+        } else {
+            // Wait for onResume (expansion) vs onStop/onDestroy (OEMs delivering PiP change before onStop).
+            pipExitPendingResume = true
+            container.player.inPictureInPicture = false
+        }
         updateKeepScreenOn()
     }
 
@@ -265,6 +276,16 @@ class MainActivity : ComponentActivity(), ActivityHooks {
         if (newConfig.orientation == Configuration.ORIENTATION_PORTRAIT) everPortrait = true
     }
 
+    override fun onStart() {
+        super.onStart()
+        if (container.isPlayerInitialized()) {
+            container.player.onForeground()
+            if (container.player.state.value.current != null) {
+                container.ensureMediaSession()
+            }
+        }
+    }
+
     // the rotation exit only listens while the app is on screen
     override fun onPause() {
         super.onPause()
@@ -273,8 +294,17 @@ class MainActivity : ComponentActivity(), ActivityHooks {
         exitPending = false
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (pipExitPendingResume) {
+            pipExitPendingResume = false
+            if (container.isPlayerInitialized()) container.player.onPipDismissed()
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        pipExitPendingResume = false
         if (fullscreen) exitListener?.enable()
     }
 
@@ -291,11 +321,15 @@ class MainActivity : ComponentActivity(), ActivityHooks {
     }
 
     override fun onDestroy() {
+        if (pip || pipExitPendingResume) {
+            pip = false
+            pipExitPendingResume = false
+            if (container.isPlayerInitialized()) container.player.onPipDismissed()
+        }
         container.player.player.removeListener(playerListener)
         runCatching { unregisterReceiver(pipReceiver) }
         orientationListener?.disable()
         exitListener?.disable()
-        controllerFuture?.let { MediaController.releaseFuture(it) }
         super.onDestroy()
     }
 
