@@ -98,6 +98,14 @@ class PlaybackLifecycleTest {
         )
     }
 
+    @Test fun pipDismissPausePolicyMatchesBackgroundAndSetting() {
+        assertTrue(PlayerManager.shouldPauseOnPipDismiss(backgroundPlay = true, pipDismissAction = "pause"))
+        assertFalse(PlayerManager.shouldPauseOnPipDismiss(backgroundPlay = true, pipDismissAction = "continue"))
+        assertTrue(PlayerManager.shouldPauseOnPipDismiss(backgroundPlay = false, pipDismissAction = "pause"))
+        assertTrue(PlayerManager.shouldPauseOnPipDismiss(backgroundPlay = false, pipDismissAction = "continue"))
+        assertTrue(PlayerManager.shouldPauseOnPipDismiss(backgroundPlay = true, pipDismissAction = "unknown"))
+    }
+
     @Test fun pipDismissGraceWindowBoundaries() {
         val t0 = 10_000L
         assertFalse(PlayerManager.isWithinPipDismissWindow(0L, t0))

@@ -42,9 +42,11 @@ class PlaybackService : MediaSessionService() {
         if (shouldStopOnTaskRemoved(hasMedia, p?.playWhenReady == true, backgroundPlay, fromPipDismiss)) {
             container.releaseMediaSession()
             pauseAllPlayersAndStopSelf()
-        } else if (fromPipDismiss && !backgroundPlay && p != null && p.playWhenReady) {
+        } else if (fromPipDismiss && p != null && p.playWhenReady &&
+            PlayerManager.shouldPauseOnPipDismiss(backgroundPlay, container.settings.current.pipDismissAction)
+        ) {
             // If onTaskRemoved arrived before MainActivity's PiP dismiss callback, still honor
-            // backgroundPlay=false by pausing while keeping the media session notification alive.
+            // the PiP dismiss pause policy while keeping the media session notification alive.
             p.pause()
         }
     }

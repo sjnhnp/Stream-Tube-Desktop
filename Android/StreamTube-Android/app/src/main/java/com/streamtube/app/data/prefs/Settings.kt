@@ -105,6 +105,8 @@ data class AppSettings(
     /** Seconds before stopping video decoding in background: 60 = 1 min, 0 = immediately, -1 = never. */
     val bgVideoSuspendSec: Int = 60,
     val autoPip: Boolean = true,
+    /** What happens when the user closes the PiP window: "pause" (default, like YouTube) or "continue". */
+    val pipDismissAction: String = "pause",
     val doubleTapSeekSec: Int = 10,
     val holdForSpeed: Boolean = true,
     val holdSpeed: Float = 2f,
@@ -206,6 +208,7 @@ object K {
     val backgroundPlay = booleanPreferencesKey("background_play")
     val bgVideoSuspendSec = intPreferencesKey("bg_video_suspend_sec")
     val autoPip = booleanPreferencesKey("auto_pip")
+    val pipDismissAction = stringPreferencesKey("pip_dismiss_action")
     val doubleTapSeekSec = intPreferencesKey("double_tap_seek")
     val holdForSpeed = booleanPreferencesKey("hold_for_speed")
     val holdSpeed = floatPreferencesKey("hold_speed")
@@ -311,6 +314,7 @@ fun Preferences.toSettings(lowRam: Boolean = false, fixedOrientation: Boolean = 
         backgroundPlay = this[K.backgroundPlay] ?: d.backgroundPlay,
         bgVideoSuspendSec = this[K.bgVideoSuspendSec] ?: d.bgVideoSuspendSec,
         autoPip = this[K.autoPip] ?: d.autoPip,
+        pipDismissAction = this[K.pipDismissAction] ?: d.pipDismissAction,
         doubleTapSeekSec = this[K.doubleTapSeekSec] ?: d.doubleTapSeekSec,
         holdForSpeed = this[K.holdForSpeed] ?: d.holdForSpeed,
         holdSpeed = this[K.holdSpeed] ?: d.holdSpeed,

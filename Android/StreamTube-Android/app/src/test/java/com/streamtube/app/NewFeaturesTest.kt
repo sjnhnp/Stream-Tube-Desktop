@@ -67,7 +67,7 @@ class NewFeaturesTest {
             "YouTube language", "Region", "Home feed", "Hide Explore chips", "Hide Shorts", "Hide live streams", "Hide upcoming / premieres",
             "Hide watched videos", "Hide channel avatars", "Hide view counts", "Hide subscriber counts", "Hide comments", "Hide related videos",
             "Hide description", "Hide chapters", "Default quality on Wi-Fi", "Preferred codec", "Default speed", "Autoplay next video",
-            "Background play", "Pause video in background", "Picture-in-picture", "Resume where you left off", "Loop videos by default", "Audio only by default",
+            "Background play", "Pause video in background", "Picture-in-picture", "When closing picture-in-picture", "Resume where you left off", "Loop videos by default", "Audio only by default",
             "Force original audio", "Rotate to fullscreen", "Seek bar preview thumbnails", "Show video title in player", "Hide controls after",
             "Double-tap to seek", "Hold for speed", "Swipe for brightness", "Swipe for volume", "Swipe down to exit fullscreen",
             "Captions on by default", "Caption size", "Caption background", "Enable SponsorBlock", "Show skip notifications",

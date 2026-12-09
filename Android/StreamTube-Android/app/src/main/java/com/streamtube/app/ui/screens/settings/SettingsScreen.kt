@@ -289,6 +289,7 @@ private fun playerItems(s: AppSettings, e: SettingsEnv): List<PrefItem> {
     val timeouts = listOf(2, 3, 4, 5, 8)
     val miniPlayers = listOf("classic" to "Docked bar (Classic)", "youtube" to "Floating window (YouTube)")
     val bgSuspendModes = listOf(60 to "After 1 minute", -1 to "Never", 0 to "Immediately")
+    val pipDismissModes = listOf("pause" to "Pause playback", "continue" to "Continue in background")
     return listOf(
         PrefItem.Group("Quality"),
         PrefItem.Choice("Default quality on Wi-Fi", QUALITIES.map { it.second }, qualityIndex(QUALITIES, s.qualityWifi), description = "Maximum resolution to start videos at.") { e.set(K.qualityWifi, QUALITIES[it].first) },
@@ -321,6 +322,16 @@ private fun playerItems(s: AppSettings, e: SettingsEnv): List<PrefItem> {
             ),
         ) { e.set(K.bgVideoSuspendSec, bgSuspendModes[it].first) },
         PrefItem.Toggle("Picture-in-picture", "Leaving the app during playback opens a small window", "Leaving the app doesn't open a window", s.autoPip) { e.set(K.autoPip, it) },
+        PrefItem.Choice(
+            "When closing picture-in-picture",
+            pipDismissModes.map { it.second },
+            idx(pipDismissModes, s.pipDismissAction),
+            enabled = s.autoPip && s.backgroundPlay,
+            optionDescriptions = listOf(
+                "Pauses playback and keeps the notification player ready to resume, like the YouTube app",
+                "Keeps audio playing in the background when the picture-in-picture window is closed",
+            ),
+        ) { e.set(K.pipDismissAction, pipDismissModes[it].first) },
         PrefItem.Group("Player layout"),
         PrefItem.Choice(
             "Mini player style", miniPlayers.map { it.second }, idx(miniPlayers, s.miniPlayerStyle),

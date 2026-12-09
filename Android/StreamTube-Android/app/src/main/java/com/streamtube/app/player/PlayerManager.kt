@@ -240,6 +240,13 @@ class PlayerManager(
     fun onPipDismissed(nowMs: Long = SystemClock.elapsedRealtime()) {
         lastPipDismissAtMs = nowMs
         inPictureInPicture = false
+        val s = settings.current
+        if (shouldPauseOnPipDismiss(s.backgroundPlay, s.pipDismissAction)) {
+            savePosition()
+            if (player.isPlaying || player.playWhenReady) {
+                player.pause()
+            }
+        }
         handleEnteredBackground()
     }
 
@@ -851,5 +858,8 @@ class PlayerManager(
             nowMs: Long,
             windowMs: Long = PIP_DISMISS_GRACE_MS,
         ): Boolean = dismissedAtMs > 0L && nowMs >= dismissedAtMs && (nowMs - dismissedAtMs) <= windowMs
+
+        internal fun shouldPauseOnPipDismiss(backgroundPlay: Boolean, pipDismissAction: String): Boolean =
+            !backgroundPlay || pipDismissAction != "continue"
     }
 }
