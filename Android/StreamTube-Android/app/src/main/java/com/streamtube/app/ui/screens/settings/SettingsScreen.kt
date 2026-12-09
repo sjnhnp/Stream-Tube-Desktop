@@ -451,7 +451,11 @@ private fun privacyItems(s: AppSettings, e: SettingsEnv): List<PrefItem> = listO
     PrefItem.Group("Watch history"),
     PrefItem.Toggle("Save watch history", "Watched videos and resume positions are saved on this device", "Watch history is paused", s.saveWatchHistory) { e.set(K.saveWatchHistory, it) },
     PrefItem.Action("Clear watch history", "Removes every watched video and resume position", Icons.Outlined.DeleteOutline, destructive = true, confirm = "All watch history will be deleted. This can't be undone.") {
-        e.scope.launch { e.c.library.clearHistory(); e.actions.toast("Watch history cleared") }
+        e.scope.launch {
+            e.c.library.clearHistory()
+            com.streamtube.app.data.HomeFeedCache.clear(e.c.context.cacheDir)
+            e.actions.toast("Watch history cleared")
+        }
     },
     PrefItem.Group("Search history"),
     PrefItem.Toggle("Save search history", "Searches are suggested again later", "Searches aren't saved", s.saveSearchHistory) { e.set(K.saveSearchHistory, it) },

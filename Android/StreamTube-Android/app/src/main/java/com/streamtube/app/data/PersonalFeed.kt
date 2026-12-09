@@ -5,9 +5,11 @@ import com.streamtube.app.data.db.AppDatabase
 import com.streamtube.app.data.innertube.YouTubeWeb
 import com.streamtube.app.data.model.ContentItem
 import com.streamtube.app.data.model.VideoItem
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.random.Random
 
 /**
@@ -24,6 +26,10 @@ class PersonalFeed(
     private val related: suspend (String) -> List<ContentItem> = { YouTubeWeb.related(it) },
     private val search: suspend (String) -> List<ContentItem>,
     private val random: Random = Random.Default,
+    private val firstPageTimeoutMs: Long = 4_500L,
+    private val nextPageTimeoutMs: Long = 6_000L,
+    private val accountFirstTimeoutMs: Long = 5_500L,
+    private val accountNextTimeoutMs: Long = 7_500L,
 ) {
     private val seeds = ArrayDeque<String>()
     private val searches = ArrayDeque<String>()
@@ -70,20 +76,36 @@ class PersonalFeed(
         if (seeds.isEmpty() && searches.isEmpty()) {
             seeds += personalPool.filter { it !in explored }.shuffled(random).take(4)
         }
-        val seedIds = List(minOf(if (first) 5 else 4, seeds.size)) { seeds.removeFirst() }
+        // Keep the first page lean (3 watch seeds, deferring search queries to page 2+ when watch seeds exist)
+        // and bound every remote source with a soft timeout so one slow proxy request cannot stall Home.
+        val seedIds = List(minOf(if (first) 3 else 4, seeds.size)) { seeds.removeFirst() }
         explored += seedIds
-        val queries = List(minOf(if (first) 2 else 1, searches.size)) { searches.removeFirst() }
+        val queries = if (first && seedIds.isNotEmpty()) emptyList()
+        else List(minOf(if (first) 2 else 1, searches.size)) { searches.removeFirst() }
+        val sourceTimeoutMs = if (first) firstPageTimeoutMs else nextPageTimeoutMs
+        val accountTimeoutMs = if (first) accountFirstTimeoutMs else accountNextTimeoutMs
 
         val accountJob = async {
             if (accountDone) emptyList()
-            else runCatching { account.homeFeed(accountToken) }.getOrNull().let { p ->
-                accountToken = p?.continuation
-                if (p == null || p.continuation == null) accountDone = true
-                p?.items.orEmpty()
+            else {
+                val res = withSoftTimeout(accountTimeoutMs) { account.homeFeed(accountToken) }
+                if (res == null) {
+                    // Timed out: skip for this page without marking accountDone so later pages can retry.
+                    emptyList()
+                } else {
+                    val p = res.getOrNull()
+                    accountToken = p?.continuation
+                    if (p == null || p.continuation == null) accountDone = true
+                    p?.items.orEmpty()
+                }
             }
         }
-        val relatedJobs = seedIds.map { id -> async { runCatching { related(id) }.getOrDefault(emptyList()) } }
-        val searchJobs = queries.map { q -> async { runCatching { search(q) }.getOrDefault(emptyList()) } }
+        val relatedJobs = seedIds.map { id ->
+            async { withSoftTimeout(sourceTimeoutMs) { related(id) }?.getOrNull().orEmpty() }
+        }
+        val searchJobs = queries.map { q ->
+            async { withSoftTimeout(sourceTimeoutMs) { search(q) }?.getOrNull().orEmpty() }
+        }
         val fresh = if (first) {
             val cutoff = System.currentTimeMillis() - 14L * 86_400_000
             val avatars = db.subscriptions().list().associate { it.channelUrl to it.avatar }
@@ -114,6 +136,17 @@ class PersonalFeed(
     }
 
     private fun usable(v: VideoItem) = v.id !in watched && v.id !in shown && !v.isUpcoming
+
+    private suspend inline fun <T> withSoftTimeout(timeoutMs: Long, crossinline block: suspend () -> T): Result<T>? =
+        withTimeoutOrNull(timeoutMs) {
+            try {
+                Result.success(block())
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Result.failure(e)
+            }
+        }
 
     private fun roundRobin(pools: List<MutableList<VideoItem>>): List<VideoItem> {
         val out = LinkedHashMap<String, VideoItem>()

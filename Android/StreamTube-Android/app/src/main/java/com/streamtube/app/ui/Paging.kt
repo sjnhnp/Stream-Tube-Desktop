@@ -35,6 +35,12 @@ class Pager<T>(
     private var next: Page? = null
     private var job: Job? = null
 
+    /** Seeds cached items for instant first render before the initial network response arrives. */
+    fun seed(cached: List<T>) {
+        if (cached.isEmpty()) return
+        _state.update { if (it.loaded || it.items.isNotEmpty()) it else it.copy(items = cached.distinctBy(dedupeKey)) }
+    }
+
     fun load(refresh: Boolean = false) {
         if (!refresh && (_state.value.loaded || _state.value.loading)) return
         job?.cancel()

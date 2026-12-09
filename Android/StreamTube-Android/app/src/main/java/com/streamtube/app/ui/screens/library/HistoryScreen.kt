@@ -185,7 +185,10 @@ fun HistoryScreen() {
         confirmButton = {
             TextButton(onClick = {
                 confirmClear = false
-                scope.launch { c.library.clearHistory() }
+                scope.launch {
+                    c.library.clearHistory()
+                    com.streamtube.app.data.HomeFeedCache.clear(c.context.cacheDir)
+                }
                 actions.toast("Watch history cleared")
             }) { Text("Clear") }
         },

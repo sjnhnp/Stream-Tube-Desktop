@@ -33,6 +33,7 @@ import com.streamtube.app.data.services.Segment
 import com.streamtube.app.data.services.SponsorBlock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -119,11 +120,11 @@ class PlayerManager(
             DefaultLoadControl.Builder()
                 .apply {
                     if (lowRam) {
-                        setBufferDurationsMs(8_000, 20_000, 1_000, 2_000)
+                        setBufferDurationsMs(8_000, 20_000, 500, 1_500)
                         setTargetBufferBytes(12 * 1024 * 1024)
                         setPrioritizeTimeOverSizeThresholds(false)
                     } else {
-                        setBufferDurationsMs(15_000, 50_000, 1_000, 2_000)
+                        setBufferDurationsMs(15_000, 50_000, 500, 1_500)
                     }
                 }
                 .build()
@@ -158,6 +159,8 @@ class PlayerManager(
     @Volatile private var lastPipDismissAtMs = 0L
 
     private var loadJob: Job? = null
+    private var segmentsJob: Job? = null
+    private var prefetchJob: Job? = null
     private var tickJob: Job? = null
     private var suspendVideoJob: Job? = null
     private var videoSuspendedInBackground = false
@@ -184,6 +187,7 @@ class PlayerManager(
                         recordedHistory = true
                         _state.value.details?.let { d -> scope.launch { library.recordWatch(d.toVideoItem()) } }
                     }
+                    scheduleUpNextPrefetch()
                 }
                 if (playbackState == Player.STATE_ENDED) onEnded()
                 updateProgress()
@@ -333,6 +337,8 @@ class PlayerManager(
     fun playOffline(video: VideoItem, uri: android.net.Uri) {
         savePosition()
         loadJob?.cancel()
+        segmentsJob?.cancel(); segmentsJob = null
+        prefetchJob?.cancel(); prefetchJob = null
         skippedThisView = mutableSetOf()
         recordedHistory = false
         pendingQualityApply = false
@@ -380,6 +386,8 @@ class PlayerManager(
         cancelAutoplay()
         savePosition()
         loadJob?.cancel()
+        segmentsJob?.cancel(); segmentsJob = null
+        prefetchJob?.cancel(); prefetchJob = null
         skippedThisView = mutableSetOf()
         recordedHistory = false
         pendingQualityApply = true
@@ -397,21 +405,59 @@ class PlayerManager(
         player.clearMediaItems()
         _progress.value = Progress(durationMs = video.durationSec * 1000)
         loadJob = scope.launch {
+            val resumeDeferred = if (startMs == null && s.resumePlayback && !video.isLive) {
+                async { runCatching { library.resumePosition(video.id) }.getOrDefault(0L) }
+            } else null
+            if (s.sbEnabled && !video.isLive) {
+                segmentsJob = scope.launch { loadSegments(video.id) }
+            }
             try {
                 val details = yt.video(video.id)
-                val sbJob = if (s.sbEnabled && !details.isLive) scope.launch { loadSegments(details.id) } else null
-                _state.update { it.copy(details = details, current = mergeItem(video, details)) }
+                if (details.isLive) {
+                    resumeDeferred?.cancel()
+                    segmentsJob?.cancel(); segmentsJob = null
+                } else if (s.sbEnabled && segmentsJob == null) {
+                    segmentsJob = scope.launch { loadSegments(details.id) }
+                }
+                _state.update {
+                    it.copy(
+                        details = details,
+                        current = mergeItem(video, details),
+                        segments = if (details.isLive) emptyList() else it.segments,
+                    )
+                }
                 val start = startMs?.takeIf { it > 0 }
-                    ?: if (s.resumePlayback && !details.isLive) library.resumePosition(details.id).takeIf {
-                        it > 5_000 && (details.durationSec == 0L || it < details.durationSec * 1000 - 15_000)
-                    } ?: 0L else 0L
+                    ?: if (s.resumePlayback && !details.isLive) {
+                        (resumeDeferred?.await() ?: library.resumePosition(details.id)).takeIf {
+                            it > 5_000 && (details.durationSec == 0L || it < details.durationSec * 1000 - 15_000)
+                        } ?: 0L
+                    } else 0L
                 prepare(details, start)
                 applySpeed(details.channelUrl)
-                sbJob?.join()
             } catch (e: Exception) {
+                resumeDeferred?.cancel()
+                segmentsJob?.cancel(); segmentsJob = null
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 _state.update { it.copy(loading = false, error = friendlyError(e)) }
             }
+        }
+    }
+
+    private fun scheduleUpNextPrefetch() {
+        if (lowRam) return
+        val st = _state.value
+        if (st.offline || st.details?.isLive == true) return
+        val currentId = st.current?.id ?: return
+        val nextId = st.upNext?.id?.takeIf { it.isNotBlank() && it != currentId } ?: return
+        if (yt.cachedDetails(nextId) != null) return
+        if (prefetchJob?.isActive == true) return
+        prefetchJob = scope.launch {
+            delay(3_000L)
+            val latest = _state.value
+            if (latest.current?.id != currentId || latest.offline) return@launch
+            val targetId = latest.upNext?.id?.takeIf { it.isNotBlank() && it != currentId } ?: return@launch
+            if (yt.cachedDetails(targetId) != null) return@launch
+            runCatching { yt.video(targetId) }
         }
     }
 
@@ -431,12 +477,20 @@ class PlayerManager(
 
     private suspend fun loadSegments(id: String) {
         val s = settings.current
-        val segs = runCatching { sponsorBlock.segments(s.sbServer, id) }.getOrDefault(emptyList())
+        val segs = try {
+            sponsorBlock.segments(s.sbServer, id)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
         val minMs = (s.sbMinDuration * 1000).toLong()
         val visible = segs.filter { seg ->
             s.sbAction(seg.category) != SegmentAction.Off && (seg.isHighlight || seg.durationMs >= minMs)
         }
-        if (_state.value.details?.id == id) _state.update { it.copy(segments = visible) }
+        if (_state.value.current?.id == id && _state.value.details?.isLive != true) {
+            _state.update { it.copy(segments = visible) }
+        }
     }
 
     private suspend fun applySpeed(channelUrl: String) {
@@ -589,6 +643,8 @@ class PlayerManager(
         restoreVideoIfSuspended()
         savePosition()
         loadJob?.cancel()
+        segmentsJob?.cancel(); segmentsJob = null
+        prefetchJob?.cancel(); prefetchJob = null
         player.stop()
         player.clearMediaItems()
         _state.value = PlayerState()

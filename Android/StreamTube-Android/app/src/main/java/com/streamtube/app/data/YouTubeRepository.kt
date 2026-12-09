@@ -14,8 +14,12 @@ import com.streamtube.app.data.model.PlaylistItem
 import com.streamtube.app.data.model.StoryboardSet
 import com.streamtube.app.data.model.VideoDetails
 import com.streamtube.app.data.model.VideoItem
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.schabi.newpipe.extractor.Image
@@ -114,19 +118,39 @@ class YouTubeRepository {
         PagedResult(more.items.mapNotNull(::mapItem), more.nextPage)
     }
 
+    private val videoScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
+    private val videoLoads = ConcurrentHashMap<String, Deferred<VideoDetails>>()
+
     fun cachedDetails(id: String): VideoDetails? = synchronized(detailsCache) {
         detailsCache[id]?.takeIf { System.currentTimeMillis() - it.first < 4 * 3600_000L }?.second
     }
 
     suspend fun video(id: String, forceRefresh: Boolean = false): VideoDetails {
         if (!forceRefresh) cachedDetails(id)?.let { return it }
-        return io {
+        val load = if (forceRefresh) {
+            startVideoLoad(id).also { fresh ->
+                videoLoads.put(id, fresh)?.cancel()
+            }
+        } else {
+            videoLoads.compute(id) { _, existing ->
+                if (existing != null && !existing.isCompleted) existing else startVideoLoad(id)
+            }!!
+        }
+        load.start()
+        return load.await()
+    }
+
+    private fun startVideoLoad(id: String): Deferred<VideoDetails> {
+        val deferred = videoScope.async(start = CoroutineStart.LAZY) {
             val info = StreamInfo.getInfo(yt, "https://www.youtube.com/watch?v=$id")
+            currentCoroutineContext().ensureActive()
             mapDetails(id, info).also { d ->
                 synchronized(detailsCache) { detailsCache[id] = System.currentTimeMillis() to d }
                 d.channelAvatar?.let { channelAvatarCache[d.channelUrl] = it }
             }
         }
+        deferred.invokeOnCompletion { videoLoads.remove(id, deferred) }
+        return deferred
     }
 
     suspend fun comments(videoId: String): PagedResult<Comment> = io {

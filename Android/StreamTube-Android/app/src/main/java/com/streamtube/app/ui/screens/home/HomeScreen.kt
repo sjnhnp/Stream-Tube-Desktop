@@ -66,6 +66,7 @@ import com.streamtube.app.ui.components.VideoCardSkeleton
 import com.streamtube.app.ui.components.ThickDivider
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -110,7 +111,14 @@ class HomeViewModel(private val c: AppContainer) : ViewModel() {
                 first = { forYou().let { PagedResult(it, morePage()) } },
                 more = { personal.next().let { PagedResult(it, morePage()) } },
                 dedupeKey = { it.key },
-            )
+            ).also { p ->
+                // Render the previous session's cached cards immediately while fresh data loads.
+                val source = com.streamtube.app.data.HomeFeedCache.sourceKey(c.settings.current, c.account.signedIn)
+                viewModelScope.launch {
+                    val cached = com.streamtube.app.data.HomeFeedCache.load(c.context.cacheDir, source)
+                    if (cached.isNotEmpty()) p.seed(cached)
+                }
+            }
             HomeTab.Recent -> Pager(viewModelScope, first = { PagedResult(recent(), null) }, more = { PagedResult(emptyList(), null) }, dedupeKey = { it.key })
             is HomeTab.Topic -> {
                 var usingSearch = false
@@ -135,7 +143,17 @@ class HomeViewModel(private val c: AppContainer) : ViewModel() {
 
     private val personal = com.streamtube.app.data.PersonalFeed(
         c.db, c.account,
-        search = { q -> c.youtube.search(q, SearchFilter.Videos).items },
+        search = { q ->
+            try {
+                com.streamtube.app.data.innertube.YouTubeWeb.search(
+                    q, com.streamtube.app.data.innertube.SearchFilters(type = 1),
+                ).items
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                c.youtube.search(q, SearchFilter.Videos).items
+            }
+        },
     )
 
     /**
@@ -159,26 +177,46 @@ class HomeViewModel(private val c: AppContainer) : ViewModel() {
 
     private suspend fun forYou(): List<ContentItem> {
         val s = c.settings.current
+        val source = com.streamtube.app.data.HomeFeedCache.sourceKey(s, c.account.signedIn)
         if (s.homeFeed == "subscriptions") {
             val feed = c.db.feed().latest(200)
             if (feed.isNotEmpty()) {
                 val avatars = c.db.subscriptions().list().associate { it.channelUrl to it.avatar }
-                return feed.map { it.toVideo(avatars[it.channelUrl]) }
+                val out = feed.map { it.toVideo(avatars[it.channelUrl]) }
+                viewModelScope.launch { com.streamtube.app.data.HomeFeedCache.save(c.context.cacheDir, source, out) }
+                return out
             }
         }
         // What the user watched and searched for leads, mixed with the account's recommendations.
         val mine = personal.first()
-        if (mine.size >= 8) return mine
-        // New install or little history: YouTube's popular feeds, interleaved.
-        val mix = if (mine.isEmpty()) popularMix() else runCatching { popularMix() }.getOrDefault(emptyList())
-        val popular = mix.filter { p -> mine.none { it.key == p.key } }.shuffled()
-        personal.addShown(popular)
-        return mine + popular
+        val result = if (mine.size >= 8) {
+            mine
+        } else {
+            // New install or little history: YouTube's popular feeds, interleaved.
+            val mix = if (mine.isEmpty()) popularMix() else runCatching { popularMix() }.getOrDefault(emptyList())
+            val popular = mix.filter { p -> mine.none { it.key == p.key } }.shuffled()
+            personal.addShown(popular)
+            mine + popular
+        }
+        if (result.isNotEmpty()) {
+            viewModelScope.launch { com.streamtube.app.data.HomeFeedCache.save(c.context.cacheDir, source, result) }
+        }
+        return result
     }
 
     private suspend fun popularMix(): List<ContentItem> = coroutineScope {
         val lists = listOf(Kiosk.Gaming, Kiosk.Podcasts, Kiosk.Music, Kiosk.Live).map { k ->
-            async { runCatching { c.youtube.kiosk(k).items }.getOrDefault(emptyList()) }
+            async {
+                withTimeoutOrNull(4_500L) {
+                    try {
+                        c.youtube.kiosk(k).items
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }.orEmpty()
+            }
         }.awaitAll().map { it.toMutableList() }
         if (lists.all { it.isEmpty() }) {
             return@coroutineScope c.youtube.search("popular videos", SearchFilter.Videos).items
@@ -276,7 +314,9 @@ fun FeedGrid(
     val firstKey = state.items.firstOrNull()?.key?.toString()
     var seenFirst by rememberSaveable { androidx.compose.runtime.mutableStateOf(firstKey) }
     LaunchedEffect(firstKey) {
-        if (firstKey != null && seenFirst != null && firstKey != seenFirst) gridState.scrollToItem(0)
+        if (firstKey != null && seenFirst != null && firstKey != seenFirst && gridState.firstVisibleItemIndex <= 2) {
+            gridState.scrollToItem(0)
+        }
         seenFirst = firstKey
     }
     val visible = remember(state.items, filter) { filter?.apply(state.items, allowShorts = true) ?: state.items }
