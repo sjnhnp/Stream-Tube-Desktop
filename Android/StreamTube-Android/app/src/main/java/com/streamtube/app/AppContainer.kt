@@ -114,8 +114,8 @@ class AppContainer(val context: Context) {
         scope.launch {
             settings.settings.map { it.contentLanguage to it.region }.distinctUntilChanged().collect { (lang, region) ->
                 youtube.setLocale(lang, region)
-                com.streamtube.app.data.innertube.InnerTube.language = lang.ifBlank { java.util.Locale.getDefault().language }
-                com.streamtube.app.data.innertube.InnerTube.region = region.ifBlank { java.util.Locale.getDefault().country.ifBlank { "US" } }
+                com.streamtube.app.data.innertube.InnerTube.language = com.streamtube.app.data.innertube.InnerTube.resolveLanguage(lang)
+                com.streamtube.app.data.innertube.InnerTube.region = com.streamtube.app.data.innertube.InnerTube.resolveRegion(region)
             }
         }
         scope.launch {

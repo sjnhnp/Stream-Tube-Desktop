@@ -172,9 +172,12 @@ object YouTubeWeb {
 
     /** A channel's Home tab. */
     suspend fun channelHome(channelId: String): ChannelHome {
-        val r = InnerTube.call("browse") { put("browseId", channelId) }
+        val browseId = channelId.substringAfter("/channel/", channelId).substringBefore('/').substringBefore('?')
+        val r = InnerTube.call("browse") { put("browseId", browseId) }
         val tabs = J.arr(J.at(r, "/contents/twoColumnBrowseResultsRenderer/tabs"))
-        val selected = tabs.mapNotNull { it["tabRenderer"] }.firstOrNull { J.bool(it["selected"]) == true }
+        val tabRenderers = tabs.mapNotNull { it["tabRenderer"] ?: it["expandableTabRenderer"] }
+        val selected = tabRenderers.firstOrNull { J.bool(it["selected"]) == true }
+            ?: tabRenderers.firstOrNull { it["content"] != null }
         val (featured, shelves) = Items.shelves(selected["content"])
         return ChannelHome(featured, shelves)
     }

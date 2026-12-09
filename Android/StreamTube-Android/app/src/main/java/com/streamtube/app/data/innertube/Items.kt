@@ -192,7 +192,8 @@ internal object Items {
                 )
             }
             "LOCKUP_CONTENT_TYPE_PLAYLIST", "LOCKUP_CONTENT_TYPE_PODCAST", "LOCKUP_CONTENT_TYPE_ALBUM",
-            "LOCKUP_CONTENT_TYPE_COURSE", "LOCKUP_CONTENT_TYPE_SHOW" -> PlaylistItem(
+            "LOCKUP_CONTENT_TYPE_COURSE", "LOCKUP_CONTENT_TYPE_SHOW", "LOCKUP_CONTENT_TYPE_MIX",
+            "LOCKUP_CONTENT_TYPE_RADIO" -> PlaylistItem(
                 url = "https://www.youtube.com/playlist?list=$id", id = id, name = oneLine(title), thumbnail = thumbnail,
                 uploader = channelName.orEmpty(), count = J.parseCount(badges.firstOrNull()), isMix = id.startsWith("RD"),
             )

@@ -40,6 +40,49 @@ object InnerTube {
     @Volatile var language: String = "en"
     @Volatile var region: String = "US"
 
+    /**
+     * ISO 3166-1 alpha-2 country codes accepted by YouTube's InnerTube `gl` parameter.
+     * Countries where YouTube has no regional storefront (notably CN, KP, IR, SY, CU, etc.)
+     * cause InnerTube to reject every request with HTTP 400 INVALID_ARGUMENT.
+     */
+    private val SUPPORTED_REGIONS: Set<String> = setOf(
+        "AE", "AL", "AM", "AR", "AT", "AU", "AZ", "BA", "BD", "BE", "BG", "BH", "BO", "BR", "BY",
+        "CA", "CH", "CL", "CO", "CR", "CY", "CZ", "DE", "DK", "DO", "DZ", "EC", "EE", "EG", "ES",
+        "FI", "FR", "GB", "GE", "GH", "GR", "GT", "HK", "HN", "HR", "HU", "ID", "IE", "IL", "IN",
+        "IQ", "IS", "IT", "JM", "JO", "JP", "KE", "KH", "KR", "KW", "KZ", "LA", "LB", "LI", "LK",
+        "LT", "LU", "LV", "LY", "MA", "MD", "ME", "MK", "MT", "MX", "MY", "NG", "NI", "NL", "NO",
+        "NP", "NZ", "OM", "PA", "PE", "PG", "PH", "PK", "PL", "PR", "PT", "PY", "QA", "RO", "RS",
+        "RU", "SA", "SE", "SG", "SI", "SK", "SN", "SV", "TH", "TN", "TR", "TW", "TZ", "UA", "UG",
+        "US", "UY", "VE", "VN", "YE", "ZA", "ZW",
+    )
+
+    private val READ_ONLY_ENDPOINTS: Set<String> = setOf(
+        "browse", "search", "next", "player",
+        "reel/reel_item_watch", "reel/reel_watch_sequence", "navigation/resolve_url",
+    )
+
+    /** Resolves a YouTube-supported `gl` region code, falling back to `US` when unsupported (e.g. `CN`). */
+    fun resolveRegion(configured: String, deviceCountry: String = java.util.Locale.getDefault().country): String {
+        val chosen = configured.trim().uppercase(java.util.Locale.ROOT)
+        if (chosen in SUPPORTED_REGIONS) return chosen
+        val fallback = deviceCountry.trim().uppercase(java.util.Locale.ROOT)
+        if (fallback in SUPPORTED_REGIONS) return fallback
+        return "US"
+    }
+
+    /** Resolves a YouTube `hl` language tag, preserving `zh-CN` / `zh-TW` on Chinese devices. */
+    fun resolveLanguage(configured: String, locale: java.util.Locale = java.util.Locale.getDefault()): String {
+        val chosen = configured.trim()
+        if (chosen.isNotEmpty()) return chosen
+        val lang = locale.language.lowercase(java.util.Locale.ROOT)
+        if (lang.isEmpty()) return "en"
+        if (lang == "zh") {
+            val country = locale.country.uppercase(java.util.Locale.ROOT)
+            return if (locale.script.equals("Hant", ignoreCase = true) || country in setOf("TW", "HK", "MO")) "zh-TW" else "zh-CN"
+        }
+        return lang
+    }
+
     val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val JSON_TYPE = "application/json".toMediaType()
 
@@ -51,6 +94,25 @@ object InnerTube {
         client: Client = Client.WEB,
         auth: InnerTubeAuth? = null,
         body: JsonObjectBuilder.() -> Unit,
+    ): JsonObject {
+        val gl = resolveRegion(region, "")
+        return try {
+            post(endpoint, client, auth, gl, body)
+        } catch (e: ApiException) {
+            if (e.status == 400 && gl != "US" && endpoint in READ_ONLY_ENDPOINTS) {
+                post(endpoint, client, auth, "US", body)
+            } else {
+                throw e
+            }
+        }
+    }
+
+    private suspend fun post(
+        endpoint: String,
+        client: Client,
+        auth: InnerTubeAuth?,
+        gl: String,
+        body: JsonObjectBuilder.() -> Unit,
     ): JsonObject = withContext(Dispatchers.IO) {
         val payload = buildJsonObject {
             putJsonObject("context") {
@@ -58,7 +120,7 @@ object InnerTube {
                     put("clientName", client.clientName)
                     put("clientVersion", client.version)
                     put("hl", language)
-                    put("gl", region)
+                    put("gl", gl)
                 }
             }
             body()

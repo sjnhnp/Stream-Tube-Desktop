@@ -1,9 +1,11 @@
 package com.streamtube.app
 
+import com.streamtube.app.data.innertube.InnerTube
 import com.streamtube.app.data.innertube.J
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import java.util.Locale
 
 /**
  * Feed counts and relative times arrive in the account's language, not always
@@ -123,5 +125,17 @@ class LocaleParseTest {
         assertEquals(now - 3 * 86_400_000L, J.parseRelativeTime("vor 3 Tagen", now))
         assertEquals(now - 3 * 86_400_000L, J.parseRelativeTime("3 dagen geleden", now))
         assertEquals(now - 3 * 86_400_000L, J.parseRelativeTime("il y a 3 j", now))
+    }
+
+    @Test fun innerTubeRegionFallsBackFromUnsupportedDeviceCountries() {
+        assertEquals("US", InnerTube.resolveRegion("", "CN"))
+        assertEquals("US", InnerTube.resolveRegion("CN", "CN"))
+        assertEquals("US", InnerTube.resolveRegion("", ""))
+        assertEquals("TW", InnerTube.resolveRegion("", "TW"))
+        assertEquals("JP", InnerTube.resolveRegion("jp", "CN"))
+        assertEquals("zh-CN", InnerTube.resolveLanguage("", Locale.CHINA))
+        assertEquals("zh-TW", InnerTube.resolveLanguage("", Locale.TAIWAN))
+        assertEquals("en", InnerTube.resolveLanguage("", Locale.US))
+        assertEquals("ja", InnerTube.resolveLanguage("ja", Locale.CHINA))
     }
 }

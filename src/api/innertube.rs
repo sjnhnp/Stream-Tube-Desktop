@@ -482,7 +482,7 @@ fn parse_lockup(l: &Value) -> Option<Item> {
                 ..Default::default()
             }))
         }
-        "LOCKUP_CONTENT_TYPE_PLAYLIST" | "LOCKUP_CONTENT_TYPE_PODCAST" | "LOCKUP_CONTENT_TYPE_ALBUM" | "LOCKUP_CONTENT_TYPE_COURSE" | "LOCKUP_CONTENT_TYPE_SHOW" => {
+        "LOCKUP_CONTENT_TYPE_PLAYLIST" | "LOCKUP_CONTENT_TYPE_PODCAST" | "LOCKUP_CONTENT_TYPE_ALBUM" | "LOCKUP_CONTENT_TYPE_COURSE" | "LOCKUP_CONTENT_TYPE_SHOW" | "LOCKUP_CONTENT_TYPE_MIX" | "LOCKUP_CONTENT_TYPE_RADIO" => {
             let first_video_id = find(l, "watchEndpoint")
                 .and_then(|w| w.get("videoId"))
                 .and_then(Value::as_str)
@@ -996,7 +996,67 @@ pub fn channel_search(channel_id: &str, query: &str) -> Result<Page> {
     Ok(collect_items(&r))
 }
 
+fn is_dynamic_mix_id(playlist_id: &str) -> bool {
+    playlist_id.starts_with("RD") && !playlist_id.starts_with("RDCLAK")
+}
+
+fn mix_seed_video_id(playlist_id: &str) -> Option<&str> {
+    for prefix in ["RDAMVM", "RD"] {
+        if let Some(rest) = playlist_id.strip_prefix(prefix) {
+            if is_video_id(rest) {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
+fn parse_mix_playlist(playlist_id: &str, r: &Value) -> PlaylistPage {
+    let mut info = PlaylistItem { id: playlist_id.to_string(), ..Default::default() };
+    let Some(pl) = r.pointer("/contents/twoColumnWatchNextResults/playlist/playlist") else {
+        return PlaylistPage { info, description: None, videos: Vec::new(), continuation: None };
+    };
+    info.title = s(pl, "/title")
+        .or_else(|| opt_text(pl.get("titleText")))
+        .unwrap_or_default();
+    crate::api::json::one_line(&mut info.title);
+    info.channel_name = opt_text(pl.get("ownerName")).map(|mut name| {
+        crate::api::json::one_line(&mut name);
+        name
+    });
+    let description = opt_text(pl.get("longBylineText"));
+    let page = collect_items(pl.get("contents").unwrap_or(&Value::Null));
+    let videos: Vec<VideoItem> = page
+        .items
+        .into_iter()
+        .filter_map(|i| match i {
+            Item::Video(v) => Some(v),
+            _ => None,
+        })
+        .collect();
+    info.thumbnail = videos.first().map(|v| v.thumbnail.clone());
+    info.first_video_id = videos.first().map(|v| v.id.clone());
+    PlaylistPage { info, description, videos, continuation: None }
+}
+
+fn mix_playlist(playlist_id: &str) -> Result<PlaylistPage> {
+    let mut body = json!({ "playlistId": playlist_id });
+    if let Some(vid) = mix_seed_video_id(playlist_id) {
+        body["videoId"] = json!(vid);
+    }
+    let page = call("next", body.clone()).map(|r| parse_mix_playlist(playlist_id, &r));
+    if matches!(&page, Ok(p) if !p.videos.is_empty()) || !super::web::connected() {
+        return page;
+    }
+    super::web::web_call("next", body)
+        .map(|r| parse_mix_playlist(playlist_id, &r))
+        .or(page)
+}
+
 pub fn playlist(playlist_id: &str) -> Result<PlaylistPage> {
+    if is_dynamic_mix_id(playlist_id) {
+        return mix_playlist(playlist_id);
+    }
     let r = browse(&format!("VL{playlist_id}"), None)?;
     let content = r.get("contents").cloned().unwrap_or(Value::Null);
     let page = collect_items(&content);
@@ -1039,6 +1099,13 @@ pub fn playlist(playlist_id: &str) -> Result<PlaylistPage> {
         Item::Video(v) => Some(v),
         _ => None,
     }).collect();
+    if videos.is_empty() && info.title.is_empty() && playlist_id.starts_with("RD") {
+        if let Ok(mix) = mix_playlist(playlist_id) {
+            if !mix.videos.is_empty() {
+                return Ok(mix);
+            }
+        }
+    }
     info.thumbnail = videos.first().map(|v| v.thumbnail.clone());
     info.first_video_id = videos.first().map(|v| v.id.clone());
     Ok(PlaylistPage { info, description, videos, continuation: page.continuation })
@@ -2184,6 +2251,65 @@ mod long_playlist_tests {
         pager.advance(Some("p3".into()));
         assert_eq!(pager.next_token(), None);
         assert_eq!(pager.take_next(), None);
+    }
+
+    #[test]
+    fn mix_playlist_detection_and_next_parsing() {
+        assert!(is_dynamic_mix_id("RDEMGq2a0Q7qYlmseCPHaAlvQA"));
+        assert!(is_dynamic_mix_id("RDy3QzV2WE-qw"));
+        assert!(is_dynamic_mix_id("RDAMVMy3QzV2WE-qw"));
+        assert!(!is_dynamic_mix_id("RDCLAK5uy_n9Fbdw7e6ap-98_A-8JYBmPv64v-Uaq1g"));
+        assert!(!is_dynamic_mix_id("PL1234567890"));
+
+        assert_eq!(mix_seed_video_id("RDy3QzV2WE-qw"), Some("y3QzV2WE-qw"));
+        assert_eq!(mix_seed_video_id("RDAMVMy3QzV2WE-qw"), Some("y3QzV2WE-qw"));
+        assert_eq!(mix_seed_video_id("RDEMGq2a0Q7qYlmseCPHaAlvQA"), None);
+        assert_eq!(mix_seed_video_id("RDMM"), None);
+
+        let response = json!({
+            "contents": {
+                "twoColumnWatchNextResults": {
+                    "playlist": {
+                        "playlist": {
+                            "title": "合辑 - 讚美之泉 Stream of Praise",
+                            "ownerName": { "simpleText": "YouTube" },
+                            "longBylineText": { "simpleText": "合辑是 YouTube 专门为你创建的播放列表" },
+                            "contents": [
+                                {
+                                    "playlistPanelVideoRenderer": {
+                                        "videoId": "y3QzV2WE-qw",
+                                        "title": { "simpleText": "耶和華祢是我的神" },
+                                        "lengthText": { "simpleText": "4:04" },
+                                        "shortBylineText": {
+                                            "runs": [{
+                                                "text": "讚美之泉",
+                                                "navigationEndpoint": {
+                                                    "browseEndpoint": { "browseId": "UC00EceQGGCMucNvwOS-jQ7A" }
+                                                }
+                                            }]
+                                        },
+                                        "thumbnail": {
+                                            "thumbnails": [{ "url": "https://i.ytimg.com/vi/y3QzV2WE-qw/hqdefault.jpg", "width": 480, "height": 360 }]
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let page = parse_mix_playlist("RDEMGq2a0Q7qYlmseCPHaAlvQA", &response);
+        assert_eq!(page.info.id, "RDEMGq2a0Q7qYlmseCPHaAlvQA");
+        assert_eq!(page.info.title, "合辑 - 讚美之泉 Stream of Praise");
+        assert_eq!(page.info.channel_name.as_deref(), Some("YouTube"));
+        assert_eq!(page.description.as_deref(), Some("合辑是 YouTube 专门为你创建的播放列表"));
+        assert_eq!(page.videos.len(), 1);
+        assert_eq!(page.videos[0].id, "y3QzV2WE-qw");
+        assert_eq!(page.videos[0].duration_secs, Some(244));
+        assert_eq!(page.info.first_video_id.as_deref(), Some("y3QzV2WE-qw"));
+        assert_eq!(page.info.thumbnail.as_deref(), Some("https://i.ytimg.com/vi/y3QzV2WE-qw/hqdefault.jpg"));
+        assert_eq!(page.continuation, None);
     }
 
     #[test]
