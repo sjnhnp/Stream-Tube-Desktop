@@ -501,37 +501,40 @@ pub fn data_dir() -> PathBuf {
         {
             let d = std::env::temp_dir().join(format!("streamtube-test-{}", std::process::id()));
             let _ = std::fs::create_dir_all(&d);
-            return d;
+            d
         }
         // portable mode (#371): with a portable.txt next to the executable, everything
         // stays in a "Data" folder beside it, so the folder can move between drives
         // and computers
-        if let Some(d) = portable_data_dir() {
-            let _ = std::fs::create_dir_all(&d);
-            return d;
-        }
-        let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
-        let d = base.join("StreamTube");
-        // carry over data from the app's previous name
-        let old = base.join("Ferrotube");
-        if !d.exists() && old.exists() {
-            let _ = std::fs::rename(&old, &d);
-        }
-        let _ = std::fs::create_dir_all(&d);
-        make_private(&d);
-        // A -wal/-shm left without its database belongs to some other copy of it;
-        // SQLite would replay it onto whatever database is put there next and
-        // damage it, so drop it before anything opens the database.
-        if !d.join("streamtube.db").exists() {
-            let _ = std::fs::remove_file(d.join("streamtube.db-wal"));
-            let _ = std::fs::remove_file(d.join("streamtube.db-shm"));
-        }
-        if !d.join("streamtube.db").exists() && d.join("ferrotube.db").exists() {
-            for ext in ["", "-wal", "-shm"] {
-                let _ = std::fs::rename(d.join(format!("ferrotube.db{ext}")), d.join(format!("streamtube.db{ext}")));
+        #[cfg(not(test))]
+        {
+            if let Some(d) = portable_data_dir() {
+                let _ = std::fs::create_dir_all(&d);
+                return d;
             }
+            let base = dirs::data_dir().unwrap_or_else(|| PathBuf::from("."));
+            let d = base.join("StreamTube");
+            // carry over data from the app's previous name
+            let old = base.join("Ferrotube");
+            if !d.exists() && old.exists() {
+                let _ = std::fs::rename(&old, &d);
+            }
+            let _ = std::fs::create_dir_all(&d);
+            make_private(&d);
+            // A -wal/-shm left without its database belongs to some other copy of it;
+            // SQLite would replay it onto whatever database is put there next and
+            // damage it, so drop it before anything opens the database.
+            if !d.join("streamtube.db").exists() {
+                let _ = std::fs::remove_file(d.join("streamtube.db-wal"));
+                let _ = std::fs::remove_file(d.join("streamtube.db-shm"));
+            }
+            if !d.join("streamtube.db").exists() && d.join("ferrotube.db").exists() {
+                for ext in ["", "-wal", "-shm"] {
+                    let _ = std::fs::rename(d.join(format!("ferrotube.db{ext}")), d.join(format!("streamtube.db{ext}")));
+                }
+            }
+            d
         }
-        d
     })
     .clone()
 }

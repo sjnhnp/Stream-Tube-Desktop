@@ -369,6 +369,7 @@ mod tests {
     #[test]
     fn portable_update_targets_the_running_copy() {
         let dir = crate::store::data_dir().join("Папка Stream Tube");
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let executable = dir.join("streamtube.exe");
         let setup = std::path::Path::new("update-setup.exe");
