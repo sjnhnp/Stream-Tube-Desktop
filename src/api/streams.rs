@@ -1221,6 +1221,13 @@ fn find_ytdlp(custom: &str) -> Option<String> {
     if p.is_file() {
         candidates.push(p.to_string_lossy().into_owned());
     }
+    #[cfg(target_os = "macos")]
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let p = std::path::Path::new(dir).join(exe);
+        if p.is_file() {
+            candidates.push(p.to_string_lossy().into_owned());
+        }
+    }
     candidates.push("yt-dlp".into());
     for c in candidates {
         let mut cmd = Command::new(&c);

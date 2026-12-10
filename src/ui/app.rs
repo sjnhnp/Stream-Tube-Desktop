@@ -3230,7 +3230,10 @@ impl AppView {
         let suggestions = if self.show_suggestions { self.all_suggestions() } else { Vec::new() };
         let hist: std::collections::HashSet<String> = self.history_suggestions.iter().cloned().collect();
         let sel = self.sel_suggestion;
+        #[cfg(not(target_os = "macos"))]
         let maximized = window.is_maximized();
+        #[cfg(target_os = "macos")]
+        let left_inset = if window.is_fullscreen() { px(16.) } else { px(80.) };
         // a narrow window drops the extras first, so the search box and the window's own
         // buttons always fit (they used to be pushed off the right edge)
         let width = window.viewport_size().width;
@@ -3242,8 +3245,12 @@ impl AppView {
             .flex()
             .flex_none()
             .items_center()
-            .h(px(56.))
-            .pl_4()
+            .h(px(56.));
+        #[cfg(target_os = "macos")]
+        let bar = bar.pl(left_inset);
+        #[cfg(not(target_os = "macos"))]
+        let bar = bar.pl_4();
+        let bar = bar
             .bg(p.bg)
             .child(
                 div()
@@ -3393,18 +3400,23 @@ impl AppView {
                     }),
             )
             .child(drag_gap("drag-r").flex_1().min_w(px(8.)))
-            .child(
-                div()
+            .child({
+                let right = div()
                     .flex()
                     .flex_none()
                     .items_center()
                     .gap_1()
                     .child(self.render_dl_button(cx))
                     .child(icon_button("settings", "settings", cx).on_click(cx.listener(|this, _, window, cx| this.go(Route::Settings, window, cx))))
-                    .child(self.account_button(!wide, cx))
+                    .child(self.account_button(!wide, cx));
+                #[cfg(not(target_os = "macos"))]
+                let right = right
                     .child(drag_gap("drag-c").w_3())
-                    .child(window_controls(maximized, cx)),
-            );
+                    .child(window_controls(maximized, cx));
+                #[cfg(target_os = "macos")]
+                let right = right.pr_4();
+                right
+            });
         #[cfg(target_os = "linux")]
         let bar = super::topbar_drag::wrap(bar, self.search.clone(), window, cx);
         bar
@@ -3997,6 +4009,8 @@ impl AppView {
             .trim()
             .trim_start_matches("for Windows")
             .trim_start_matches("Windows")
+            .trim_start_matches("for macOS")
+            .trim_start_matches("macOS")
             .trim()
             .trim_start_matches(['v', 'V'])
             .to_string();
@@ -4779,6 +4793,7 @@ fn drag_gap(id: &'static str) -> Stateful<Div> {
 
 /// Minimize / maximize / close, drawn in the top bar. The OS handles the clicks
 /// (WindowControlArea), so Snap Layouts on the maximize button work as usual.
+#[cfg(not(target_os = "macos"))]
 fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
     let p = pal(cx);
     let btn = |id: &'static str, icon_name: &'static str, area: WindowControlArea, close: bool| {

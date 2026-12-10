@@ -176,6 +176,8 @@ fn main() {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Stream Tube".into()),
                     appears_transparent: true,
+                    #[cfg(target_os = "macos")]
+                    traffic_light_position: Some(point(px(14.), px(21.))),
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(720.), px(480.))),

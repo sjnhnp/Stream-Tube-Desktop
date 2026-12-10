@@ -882,23 +882,36 @@ pub fn load_history(cx: &mut App) {
 static FFMPEG_FETCHING: AtomicBool = AtomicBool::new(false);
 static PENDING: Mutex<Vec<(VideoItem, Option<String>)>> = Mutex::new(Vec::new());
 
-/// yt-dlp's FFmpeg builds: (repository, release, file). The Linux one is static,
-/// so it runs on any distribution.
-const FFMPEG_ASSET: (&str, &str, &str) = (
-    "yt-dlp/FFmpeg-Builds",
-    "tags/latest",
-    if cfg!(all(windows, target_arch = "aarch64")) {
-        "ffmpeg-master-latest-winarm64-gpl-shared.zip"
-    } else if cfg!(windows) {
-        "ffmpeg-master-latest-win64-gpl-shared.zip"
-    } else {
-        "ffmpeg-master-latest-linux64-gpl.tar.xz"
-    },
-);
+/// Prebuilt FFmpeg archive/binary: (repository, release, file).
+const FFMPEG_ASSET: (&str, &str, &str) = if cfg!(all(windows, target_arch = "aarch64")) {
+    ("yt-dlp/FFmpeg-Builds", "tags/latest", "ffmpeg-master-latest-winarm64-gpl-shared.zip")
+} else if cfg!(windows) {
+    ("yt-dlp/FFmpeg-Builds", "tags/latest", "ffmpeg-master-latest-win64-gpl-shared.zip")
+} else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    ("eugeneware/ffmpeg-static", "latest", "ffmpeg-darwin-arm64.gz")
+} else if cfg!(target_os = "macos") {
+    ("eugeneware/ffmpeg-static", "latest", "ffmpeg-darwin-x64.gz")
+} else {
+    ("yt-dlp/FFmpeg-Builds", "tags/latest", "ffmpeg-master-latest-linux64-gpl.tar.xz")
+};
 
 /// Download sizes shown on the buttons that fetch the tools.
-pub const FFMPEG_SIZE: &str = if cfg!(windows) { "91 MB" } else { "158 MB" };
-pub const YTDLP_SIZE: &str = if cfg!(windows) { "24 MB" } else { "41 MB" };
+pub const FFMPEG_SIZE: &str = if cfg!(windows) {
+    "91 MB"
+} else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+    "19 MB"
+} else if cfg!(target_os = "macos") {
+    "25 MB"
+} else {
+    "158 MB"
+};
+pub const YTDLP_SIZE: &str = if cfg!(windows) {
+    "24 MB"
+} else if cfg!(target_os = "macos") {
+    "37 MB"
+} else {
+    "41 MB"
+};
 
 /// Downloads a file from a GitHub release into `dest`, and keeps it only if it
 /// matches the SHA-256 GitHub lists for it. `release` is "latest" or "tags/<tag>".
@@ -995,6 +1008,11 @@ pub fn ffmpeg_path() -> Option<String> {
         cands.push(d.join(exe));
         cands.push(d.join("ffmpeg").join(exe));
     }
+    #[cfg(target_os = "macos")]
+    {
+        cands.push(std::path::PathBuf::from("/opt/homebrew/bin/ffmpeg"));
+        cands.push(std::path::PathBuf::from("/usr/local/bin/ffmpeg"));
+    }
     if let Some(p) = cands.into_iter().find(|p| p.is_file()) {
         return Some(p.to_string_lossy().into_owned());
     }
@@ -1032,6 +1050,32 @@ pub fn fetch_ffmpeg(cx: &mut App) {
             let archive = tmp.join(FFMPEG_ASSET.2);
             download_github_asset_progress(FFMPEG_ASSET, &archive, Some(&FFMPEG_PCT))?;
             FFMPEG_PCT.store(UNPACKING, Ordering::SeqCst);
+            if FFMPEG_ASSET.2.ends_with(".gz") {
+                // Single gzipped static binary (macOS ffmpeg-static).
+                let staging = store::data_dir().join("ffmpeg-staging");
+                let _ = std::fs::remove_dir_all(&staging);
+                std::fs::create_dir_all(&staging)?;
+                let _cleanup_staging = RemoveDirOnDrop(staging.clone());
+                let out_path = staging.join("ffmpeg");
+                let out_file = std::fs::File::create(&out_path)?;
+                let mut c = Command::new("gzip");
+                c.args(["-dc"]).arg(&archive).stdout(Stdio::from(out_file));
+                hide_window(&mut c);
+                if !c.status()?.success() {
+                    anyhow::bail!("could not unpack FFmpeg");
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o755))?;
+                }
+                let _ = std::fs::remove_dir_all(&dir);
+                if std::fs::rename(&staging, &dir).is_err() {
+                    std::fs::create_dir_all(&dir)?;
+                    std::fs::copy(&out_path, dir.join("ffmpeg"))?;
+                }
+                return Ok(());
+            }
             // Windows 10+ ships bsdtar in System32 (which reads zip files). Prefer
             // System32\tar.exe explicitly so Git Bash / MSYS2 GNU tar on PATH cannot hijack it.
             let tar_bin = if cfg!(windows) {
@@ -1114,6 +1158,8 @@ const YTDLP_ASSET: (&str, &str, &str) = (
         "yt-dlp_arm64.exe"
     } else if cfg!(windows) {
         "yt-dlp.exe"
+    } else if cfg!(target_os = "macos") {
+        "yt-dlp_macos"
     } else {
         "yt-dlp_linux"
     },

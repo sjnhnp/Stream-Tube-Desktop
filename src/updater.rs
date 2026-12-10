@@ -59,7 +59,7 @@ pub fn current_version() -> &'static str {
 
 fn strip_tag_prefix(v: &str) -> &str {
     let v = v.trim();
-    for prefix in ["windows-", "win-", "desktop-", "android-"] {
+    for prefix in ["windows-", "win-", "macos-", "mac-", "desktop-", "android-"] {
         if v.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)) {
             return v[prefix.len()..].trim_start_matches(['v', 'V']);
         }
@@ -94,21 +94,29 @@ pub fn is_newer(tag: &str, current: &str) -> bool {
     parse_version(tag) > parse_version(current)
 }
 
-fn want_asset_for(name: &str, windows: bool, aarch64: bool) -> bool {
+fn want_asset_for(name: &str, os: &str, aarch64: bool) -> bool {
     let n = name.to_ascii_lowercase();
-    if windows {
-        if !(n.ends_with(".exe") && n.contains("setup")) {
-            return false;
+    match os {
+        "windows" => {
+            if !(n.ends_with(".exe") && n.contains("setup")) {
+                return false;
+            }
+            let is_arm64 = n.contains("arm64") || n.contains("aarch64");
+            if aarch64 { is_arm64 } else { !is_arm64 }
         }
-        let is_arm64 = n.contains("arm64") || n.contains("aarch64");
-        if aarch64 { is_arm64 } else { !is_arm64 }
-    } else {
-        n.contains("linux") && (n.ends_with(".tar.gz") || n.ends_with(".appimage"))
+        "macos" => {
+            if !(n.contains("macos") && n.ends_with(".dmg")) {
+                return false;
+            }
+            let is_arm64 = n.contains("arm64") || n.contains("aarch64");
+            if aarch64 { is_arm64 } else { !is_arm64 }
+        }
+        _ => n.contains("linux") && (n.ends_with(".tar.gz") || n.ends_with(".appimage")),
     }
 }
 
 fn pick_asset(assets: &[Value]) -> Option<Asset> {
-    let want = |name: &str| want_asset_for(name, cfg!(windows), cfg!(target_arch = "aarch64"));
+    let want = |name: &str| want_asset_for(name, std::env::consts::OS, cfg!(target_arch = "aarch64"));
     assets.iter().find_map(|a| {
         let name = a.get("name")?.as_str()?;
         if !want(name) {
@@ -388,13 +396,18 @@ mod tests {
 
     #[test]
     fn prefers_newest_release_with_matching_platform_asset() {
-        let ext = if cfg!(all(windows, target_arch = "aarch64")) {
-            "windows-arm64-setup.exe"
+        let (tag_prefix, ext) = if cfg!(all(windows, target_arch = "aarch64")) {
+            ("win-v", "windows-arm64-setup.exe")
         } else if cfg!(windows) {
-            "windows-x64-setup.exe"
+            ("win-v", "windows-x64-setup.exe")
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            ("macos-v", "macos-arm64.dmg")
+        } else if cfg!(target_os = "macos") {
+            ("macos-v", "macos-x64.dmg")
         } else {
-            "linux-x86_64.tar.gz"
+            ("v", "linux-x86_64.tar.gz")
         };
+        let release_tag = format!("{tag_prefix}1.0.7");
         let good = format!("StreamTube-1.0.7-{ext}");
         let android_only = serde_json::json!({
             "tag_name": "android-v2.0.0",
@@ -411,30 +424,36 @@ mod tests {
         let releases = vec![
             android_only,
             serde_json::json!({
-                "tag_name": "win-v1.0.7",
-                "name": "Stream Tube for Windows 1.0.7",
+                "tag_name": release_tag,
+                "name": "Stream Tube 1.0.7",
                 "draft": false,
                 "prerelease": false,
                 "html_url": "https://example.invalid/desktop",
                 "body": "",
-                "assets": [{ "name": good, "browser_download_url": format!("https://github.com/{}/releases/download/win-v1.0.7/{good}", super::REPO), "size": 10 }]
+                "assets": [{ "name": good, "browser_download_url": format!("https://github.com/{}/releases/download/{release_tag}/{good}", super::REPO), "size": 10 }]
             }),
         ];
         let picked = super::select_release(&releases, "1.0.6").expect("desktop release");
-        assert_eq!(picked.tag, "win-v1.0.7");
+        assert_eq!(picked.tag, release_tag);
         assert!(picked.asset.is_some());
         assert!(super::select_release(&releases, "1.0.7").is_none());
     }
 
     #[test]
-    fn matches_windows_architecture_assets() {
-        assert!(super::want_asset_for("StreamTube-1.0.7-windows-x64-setup.exe", true, false));
-        assert!(super::want_asset_for("StreamTube-1.0.6-setup.exe", true, false));
-        assert!(!super::want_asset_for("StreamTube-1.0.7-windows-arm64-setup.exe", true, false));
-        assert!(super::want_asset_for("StreamTube-1.0.7-windows-arm64-setup.exe", true, true));
-        assert!(!super::want_asset_for("StreamTube-1.0.7-windows-x64-setup.exe", true, true));
-        assert!(!super::want_asset_for("StreamTube-1.0.6-setup.exe", true, true));
-        assert!(!super::want_asset_for("StreamTube-1.0.7-windows-arm64.zip", true, true));
+    fn matches_windows_and_macos_architecture_assets() {
+        assert!(super::want_asset_for("StreamTube-1.0.7-windows-x64-setup.exe", "windows", false));
+        assert!(super::want_asset_for("StreamTube-1.0.6-setup.exe", "windows", false));
+        assert!(!super::want_asset_for("StreamTube-1.0.7-windows-arm64-setup.exe", "windows", false));
+        assert!(super::want_asset_for("StreamTube-1.0.7-windows-arm64-setup.exe", "windows", true));
+        assert!(!super::want_asset_for("StreamTube-1.0.7-windows-x64-setup.exe", "windows", true));
+        assert!(!super::want_asset_for("StreamTube-1.0.6-setup.exe", "windows", true));
+        assert!(!super::want_asset_for("StreamTube-1.0.7-windows-arm64.zip", "windows", true));
+
+        assert!(super::want_asset_for("StreamTube-1.0.7-macos-arm64.dmg", "macos", true));
+        assert!(!super::want_asset_for("StreamTube-1.0.7-macos-x64.dmg", "macos", true));
+        assert!(super::want_asset_for("StreamTube-1.0.7-macos-x64.dmg", "macos", false));
+        assert!(!super::want_asset_for("StreamTube-1.0.7-macos-arm64.dmg", "macos", false));
+        assert!(!super::want_asset_for("StreamTube-1.0.7-windows-x64-setup.exe", "macos", false));
     }
     #[test]
     fn versions() {
@@ -447,6 +466,8 @@ mod tests {
         assert!(is_newer("win-v1.0.7", "1.0.6"));
         assert!(!is_newer("win-v1.0.6", "1.0.6"));
         assert!(is_newer("win-v1.2", "1.1"));
+        assert!(is_newer("macos-v1.0.7", "1.0.6"));
+        assert!(!is_newer("macos-v1.0.6", "1.0.6"));
     }
 
     #[test]
@@ -455,6 +476,10 @@ mod tests {
             "windows-arm64-setup.exe"
         } else if cfg!(windows) {
             "windows-x64-setup.exe"
+        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            "macos-arm64.dmg"
+        } else if cfg!(target_os = "macos") {
+            "macos-x64.dmg"
         } else {
             "linux-x86_64.tar.gz"
         };

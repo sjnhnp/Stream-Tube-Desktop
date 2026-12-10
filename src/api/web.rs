@@ -422,6 +422,29 @@ fn find_browser() -> Option<(String, PathBuf)> {
     }
     #[cfg(not(windows))]
     {
+        #[cfg(target_os = "macos")]
+        {
+            let home_apps = dirs::home_dir().map(|h| h.join("Applications"));
+            let roots: Vec<PathBuf> = [Some(PathBuf::from("/Applications")), home_apps]
+                .into_iter()
+                .flatten()
+                .collect();
+            let app_bins = [
+                ("Google Chrome", "Google Chrome.app/Contents/MacOS/Google Chrome"),
+                ("Brave", "Brave Browser.app/Contents/MacOS/Brave Browser"),
+                ("Microsoft Edge", "Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+                ("Vivaldi", "Vivaldi.app/Contents/MacOS/Vivaldi"),
+                ("Chromium", "Chromium.app/Contents/MacOS/Chromium"),
+            ];
+            for (name, rel) in app_bins {
+                for root in &roots {
+                    let p = root.join(rel);
+                    if p.is_file() {
+                        return Some((name.to_string(), p));
+                    }
+                }
+            }
+        }
         let path = std::env::var_os("PATH")?;
         let find_in_path = |bin: &str| {
             std::env::split_paths(&path).map(|dir| dir.join(bin)).find(|p| p.is_file())

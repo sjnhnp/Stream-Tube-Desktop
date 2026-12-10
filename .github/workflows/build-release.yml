@@ -5,13 +5,16 @@ name: Build & Release
 #   - windows-all   : Windows x64 + 原生 arm64 双架构并行编译，合并发布至同一 win-v* Release
 #   - windows-x64   : 仅 Windows amd64 / x64
 #   - windows-arm64 : 仅 Windows arm64 原生（windows-11-arm）
+#   - macos-all     : macOS Apple Silicon (arm64) + Intel (x64) 双架构并行编译，合并发布至同一 macos-v* Release
+#   - macos-arm64   : 仅 macOS Apple Silicon (arm64, macos-15)
+#   - macos-x64     : 仅 macOS Intel (x64, macos-15-intel)
 #   - android       : 仅 Android 车机/手机通用 APK
-#   - all           : Windows x64 + Windows arm64 + Android APK 三端全并行
+#   - all           : Windows x64/arm64 + macOS arm64/x64 + Android APK 五端全并行
 on:
   workflow_dispatch:
     inputs:
       target:
-        description: 编译发布目标（windows-all / windows-x64 / windows-arm64 / android / all）
+        description: 编译发布目标（windows-all / windows-x64 / windows-arm64 / macos-all / macos-arm64 / macos-x64 / android / all）
         type: choice
         required: true
         default: windows-all
@@ -19,10 +22,17 @@ on:
           - windows-all
           - windows-x64
           - windows-arm64
+          - macos-all
+          - macos-arm64
+          - macos-x64
           - android
           - all
       windows_version:
         description: Windows 版本号，可不加 v（如 1.0.7）；留空按上次 Windows Release 末位自动 +1
+        type: string
+        default: ""
+      macos_version:
+        description: macOS 版本号，可不加 v（如 1.0.7）；留空按上次 macOS Release 末位自动 +1
         type: string
         default: ""
       android_version:
@@ -30,7 +40,7 @@ on:
         type: string
         default: ""
       run_tests:
-        description: 编译前运行单元测试（Windows cargo test / Android unit tests）
+        description: 编译前运行单元测试（Windows/macOS cargo test / Android unit tests）
         type: boolean
         default: true
       publish_release:
@@ -53,7 +63,7 @@ jobs:
   # ───────────────────────── Windows 1/3：版本解析与草稿准备 ─────────────────────────
   windows_prepare:
     name: Windows prepare
-    if: ${{ inputs.target != 'android' }}
+    if: ${{ inputs.target == 'windows-all' || inputs.target == 'windows-x64' || inputs.target == 'windows-arm64' || inputs.target == 'all' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -304,7 +314,7 @@ jobs:
   windows_build:
     name: Windows (${{ matrix.arch }})
     needs: windows_prepare
-    if: ${{ inputs.target != 'android' }}
+    if: ${{ inputs.target == 'windows-all' || inputs.target == 'windows-x64' || inputs.target == 'windows-arm64' || inputs.target == 'all' }}
     strategy:
       fail-fast: false
       matrix:
@@ -453,7 +463,7 @@ jobs:
   windows_publish:
     name: Windows publish
     needs: [windows_prepare, windows_build]
-    if: ${{ inputs.target != 'android' && inputs.publish_release != false }}
+    if: ${{ (inputs.target == 'windows-all' || inputs.target == 'windows-x64' || inputs.target == 'windows-arm64' || inputs.target == 'all') && inputs.publish_release != false }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     env:
@@ -520,6 +530,377 @@ jobs:
             echo
             echo "- 版本号：\`$WIN_VERSION\`"
             echo "- 页面：https://github.com/$GH_REPO/releases/tag/$WIN_RELEASE_TAG"
+            echo
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ───────────────────────── macOS 1/3：版本解析与草稿准备 ─────────────────────────
+  macos_prepare:
+    name: macOS prepare
+    if: ${{ inputs.target == 'macos-all' || inputs.target == 'macos-arm64' || inputs.target == 'macos-x64' || inputs.target == 'all' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      prev_tag: ${{ steps.resolve.outputs.prev_tag }}
+      matrix: ${{ steps.resolve.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve macOS version, matrix and release notes
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_VERSION: ${{ inputs.macos_version }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          target = os.environ["INPUT_TARGET"].strip()
+          raw_input = os.environ.get("INPUT_VERSION", "").strip()
+          repo = os.environ["GH_REPO"]
+
+          ARCH_MATRIX = {
+              "arm64": {
+                  "arch": "arm64",
+                  "runner": "macos-15",
+              },
+              "x64": {
+                  "arch": "x64",
+                  "runner": "macos-15-intel",
+              },
+          }
+
+          if target == "macos-arm64":
+              arches = ["arm64"]
+          elif target == "macos-x64":
+              arches = ["x64"]
+          else:
+              arches = ["arm64", "x64"]
+
+          matrix = [ARCH_MATRIX[a] for a in arches]
+
+          def read_cargo_version():
+              with open("Cargo.toml", encoding="utf-8") as f:
+                  text = f.read()
+              m = re.search(r'^version\s*=\s*"([^"]+)"', text, flags=re.MULTILINE)
+              return m.group(1) if m else "1.0.6"
+
+          def strip_prefix(s):
+              s = re.sub(r'^(?:macos-|mac-|desktop-)', '', s.strip(), flags=re.IGNORECASE)
+              s = re.sub(r'^[vV]', '', s)
+              return s.strip()
+
+          def parse_ver(v):
+              v = strip_prefix(v)
+              core, pre = (v.split("-", 1) + [""])[:2]
+              nums = [int(p) if p.isdigit() else 0 for p in core.split(".")]
+              while len(nums) < 3:
+                  nums.append(0)
+              pre_low = pre.lower()
+              if not pre_low:
+                  stage = 9
+              elif pre_low.startswith("rc"):
+                  stage = 3
+              elif pre_low.startswith("beta"):
+                  stage = 2
+              elif pre_low.startswith("alpha"):
+                  stage = 1
+              else:
+                  stage = 0
+              digits = "".join(c for c in pre_low if c.isdigit())
+              pre_num = int(digits) if digits else 0
+              return (nums[0], nums[1], nums[2], stage, pre_num)
+
+          def bump_version(ver):
+              if "-" in ver:
+                  base, pre = ver.split("-", 1)
+                  m = re.match(r'^(.*?)(\d+)$', pre)
+                  if m:
+                      return f"{base}-{m.group(1)}{int(m.group(2)) + 1}"
+                  ver = base
+              parts = ver.split(".")
+              if parts and parts[-1].isdigit():
+                  parts[-1] = str(int(parts[-1]) + 1)
+                  return ".".join(parts)
+              raise ValueError(f"Cannot increment version: {ver}")
+
+          def is_macos_release(rel):
+              tag = (rel.get("tag_name") or "").strip().lower()
+              if tag.startswith(("macos-v", "mac-v")):
+                  return True
+              for asset in rel.get("assets") or []:
+                  name = (asset.get("name") or "").lower()
+                  if "macos" in name and name.endswith(".dmg"):
+                      return True
+              return False
+
+          def fetch_releases():
+              proc = subprocess.run(
+                  ["gh", "api", f"repos/{repo}/releases?per_page=50"],
+                  capture_output=True, text=True, check=False,
+              )
+              if proc.returncode != 0 or not proc.stdout.strip():
+                  return []
+              data = json.loads(proc.stdout)
+              if not isinstance(data, list):
+                  return []
+              data.sort(key=lambda r: r.get("created_at") or "", reverse=True)
+              return [r for r in data if isinstance(r, dict)]
+
+          releases = fetch_releases()
+          published_tags = {r.get("tag_name", "") for r in releases if not r.get("draft")}
+          mac_releases = [r for r in releases if not r.get("draft") and is_macos_release(r)]
+
+          best_ver = None
+          for r in mac_releases:
+              v = strip_prefix(r.get("tag_name") or "")
+              if re.match(r'^\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?$', v):
+                  if best_ver is None or parse_ver(v) > parse_ver(best_ver):
+                      best_ver = v
+
+          cargo_ver = read_cargo_version()
+          if raw_input:
+              version = strip_prefix(raw_input)
+              if not re.match(r'^\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?$', version):
+                  sys.exit(f"Invalid macOS version format: {raw_input}")
+              tag = f"macos-v{version}"
+          else:
+              if best_ver is None:
+                  version = cargo_ver
+              elif parse_ver(cargo_ver) > parse_ver(best_ver):
+                  version = cargo_ver
+              else:
+                  version = bump_version(best_ver)
+              tag = f"macos-v{version}"
+              while tag in published_tags:
+                  version = bump_version(version)
+                  tag = f"macos-v{version}"
+
+          prev_tag = ""
+          for r in mac_releases:
+              t = (r.get("tag_name") or "").strip()
+              if t and t != tag:
+                  prev_tag = t
+                  break
+
+          def git(*args):
+              return subprocess.run(["git", *args], capture_output=True, text=True, check=False)
+
+          rev_range = None
+          if prev_tag and git("rev-parse", "--verify", f"refs/tags/{prev_tag}").returncode == 0:
+              rev_range = f"{prev_tag}..HEAD"
+
+          if rev_range:
+              log = git("log", rev_range, "--no-merges", "--pretty=format:%h%x1f%s%x1f%b%x1e").stdout
+              heading = f"### 更新内容（自 `{prev_tag}` 以来）"
+          else:
+              log = git("log", "-n", "15", "--no-merges", "--pretty=format:%h%x1f%s%x1f%b%x1e").stdout
+              heading = "### 最近更新内容"
+
+          lines = [
+              f"## Stream Tube for macOS {version}",
+              "",
+              f"- **Apple Silicon（M1 / M2 / M3 / M4）**：**`StreamTube-{version}-macos-arm64.dmg`**",
+              f"- **Intel Mac（x86_64）**：**`StreamTube-{version}-macos-x64.dmg`**",
+              "- 已内置 `libmpv` 及全部依赖库，无需提前安装 Homebrew（要求 macOS 13.0+）。",
+              "- **首次打开提示**：由于未进行 Apple 公证签名，拖入「应用程序」后若系统提示无法验证开发者或已损坏，在终端运行一次 `xattr -cr \"/Applications/Stream Tube.app\"` 即可正常打开。",
+              "",
+              heading,
+              "",
+          ]
+
+          entries = [e.strip() for e in log.split("\x1e") if e.strip()]
+          if not entries:
+              lines.append("- 基于相同代码提交重新构建，无新增代码变更。")
+          else:
+              for entry in entries:
+                  parts = entry.split("\x1f")
+                  short_sha = parts[0].strip()
+                  subject = parts[1].strip() if len(parts) > 1 else ""
+                  body = parts[2].strip() if len(parts) > 2 else ""
+                  lines.append(f"- **{subject}** (`{short_sha}`)")
+                  if body:
+                      for b_line in body.splitlines():
+                          b_line = b_line.strip()
+                          if not b_line:
+                              continue
+                          if b_line.startswith(("- ", "* ")):
+                              lines.append(f"  {b_line}")
+                          else:
+                              lines.append(f"  - {b_line}")
+
+          if prev_tag:
+              lines.extend([
+                  "",
+                  f"**完整提交对比**: https://github.com/{repo}/compare/{prev_tag}...{tag}",
+              ])
+
+          notes_path = os.path.join(os.environ["RUNNER_TEMP"], "macos-release-notes.md")
+          with open(notes_path, "w", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+
+          print(f"Resolved macOS version={version}, tag={tag}, prev_tag={prev_tag}, arches={arches}")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version={version}\n")
+              out.write(f"tag={tag}\n")
+              out.write(f"prev_tag={prev_tag}\n")
+              out.write(f"matrix={json.dumps(matrix)}\n")
+          PY
+
+      - name: Prepare draft GitHub Release
+        if: ${{ inputs.publish_release != false }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MACOS_VERSION: ${{ steps.resolve.outputs.version }}
+          MACOS_RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          notes="${{ runner.temp }}/macos-release-notes.md"
+          title="Stream Tube for macOS $MACOS_VERSION"
+          if gh release view "$MACOS_RELEASE_TAG" >/dev/null 2>&1; then
+            gh release edit "$MACOS_RELEASE_TAG" --title "$title" --notes-file "$notes"
+          else
+            args=(--draft --title "$title" --notes-file "$notes" --target "${{ github.sha }}")
+            if [ "$PRERELEASE" = "true" ]; then
+              args+=(--prerelease)
+            fi
+            gh release create "$MACOS_RELEASE_TAG" "${args[@]}"
+          fi
+
+  # ───────────────────────── macOS 2/3：arm64 & x64 原生并行构建 ─────────────────────────
+  macos_build:
+    name: macOS (${{ matrix.arch }})
+    needs: macos_prepare
+    if: ${{ inputs.target == 'macos-all' || inputs.target == 'macos-arm64' || inputs.target == 'macos-x64' || inputs.target == 'all' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.macos_prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      APP_VERSION: ${{ needs.macos_prepare.outputs.version }}
+      MACOS_VERSION: ${{ needs.macos_prepare.outputs.version }}
+      MACOS_RELEASE_TAG: ${{ needs.macos_prepare.outputs.tag }}
+      MACOS_ARCH: ${{ matrix.arch }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: macos-${{ matrix.arch }}
+
+      - name: Install libmpv via Homebrew (${{ matrix.arch }})
+        run: brew install mpv
+
+      - name: Build macOS release binary
+        run: cargo build --release --locked
+
+      - name: Run macOS unit tests
+        if: ${{ inputs.run_tests != false }}
+        run: cargo test --release --locked
+
+      - name: Package self-contained .app & .dmg (${{ matrix.arch }})
+        run: |
+          chmod +x packaging/macos/package_dmg.sh
+          bash packaging/macos/package_dmg.sh "$MACOS_VERSION" "$MACOS_ARCH" target/release/streamtube dist
+
+      - name: Upload macOS (${{ matrix.arch }}) assets directly to Release
+        if: ${{ inputs.publish_release != false }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release upload "$MACOS_RELEASE_TAG" dist/* --clobber
+
+  # ───────────────────────── macOS 3/3：合并校验并正式发布 ─────────────────────────
+  macos_publish:
+    name: macOS publish
+    needs: [macos_prepare, macos_build]
+    if: ${{ (inputs.target == 'macos-all' || inputs.target == 'macos-arm64' || inputs.target == 'macos-x64' || inputs.target == 'all') && inputs.publish_release != false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      MACOS_VERSION: ${{ needs.macos_prepare.outputs.version }}
+      MACOS_RELEASE_TAG: ${{ needs.macos_prepare.outputs.tag }}
+      PRERELEASE: ${{ inputs.prerelease }}
+    steps:
+      - name: Merge SHA256SUMS.txt and publish Release
+        run: |
+          mkdir -p sums
+          gh release download "$MACOS_RELEASE_TAG" --pattern "SHA256SUMS*.txt" --dir sums || true
+          python3 - <<'PY'
+          import glob
+          import json
+          import os
+          import subprocess
+
+          tag = os.environ["MACOS_RELEASE_TAG"]
+          info = json.loads(subprocess.check_output(["gh", "release", "view", tag, "--json", "assets"], text=True))
+          asset_names = {a["name"] for a in info.get("assets", [])}
+          temp_sum_assets = sorted(n for n in asset_names if n.startswith("SHA256SUMS-macos-") and n.endswith(".txt"))
+
+          merged = {}
+          ordered_files = []
+          if os.path.isfile("sums/SHA256SUMS.txt"):
+              ordered_files.append("sums/SHA256SUMS.txt")
+          ordered_files.extend(sorted(glob.glob("sums/SHA256SUMS-macos-*.txt")))
+
+          for path in ordered_files:
+              with open(path, encoding="utf-8") as f:
+                  for line in f:
+                      parts = line.strip().split(None, 1)
+                      if len(parts) == 2:
+                          digest, fname = parts[0].lower(), parts[1].lstrip("*")
+                          if fname in asset_names and not fname.startswith("SHA256SUMS"):
+                              merged[fname] = digest
+
+          lines = [f"{merged[k]}  {k}" for k in sorted(merged)]
+          with open("SHA256SUMS.txt", "w", encoding="utf-8", newline="\n") as f:
+              f.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+
+          with open("temp_sums.txt", "w", encoding="utf-8") as f:
+              for name in temp_sum_assets:
+                  f.write(name + "\n")
+          PY
+
+          gh release upload "$MACOS_RELEASE_TAG" SHA256SUMS.txt --clobber
+          while IFS= read -r tmp_name; do
+            [ -n "$tmp_name" ] && gh release delete-asset "$MACOS_RELEASE_TAG" "$tmp_name" --yes || true
+          done < temp_sums.txt
+
+          edit_args=(--draft=false)
+          if [ "$PRERELEASE" = "true" ]; then
+            edit_args+=(--prerelease)
+          fi
+          gh release edit "$MACOS_RELEASE_TAG" "${edit_args[@]}"
+
+          {
+            echo "### macOS Release \`$MACOS_RELEASE_TAG\` 已发布"
+            echo
+            echo "- 版本号：\`$MACOS_VERSION\`"
+            echo "- 页面：https://github.com/$GH_REPO/releases/tag/$MACOS_RELEASE_TAG"
             echo
             echo '```'
             cat SHA256SUMS.txt

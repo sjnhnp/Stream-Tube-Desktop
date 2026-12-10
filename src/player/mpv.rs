@@ -202,6 +202,26 @@ fn linux_candidates(exe_dir: Option<&std::path::Path>) -> Vec<PathBuf> {
     c
 }
 
+#[cfg(target_os = "macos")]
+fn macos_candidates(exe_dir: Option<&std::path::Path>) -> Vec<PathBuf> {
+    let mut c = Vec::new();
+    if let Some(d) = exe_dir {
+        // Inside Stream Tube.app/Contents/MacOS/streamtube -> ../Frameworks/libmpv.2.dylib
+        for name in LIBRARY_NAMES {
+            c.push(d.join("../Frameworks").join(name));
+            c.push(d.join(name));
+        }
+    }
+    // Homebrew fallback for local / developer runs outside the .app bundle.
+    for dir in ["/opt/homebrew/lib", "/usr/local/lib"] {
+        for name in LIBRARY_NAMES {
+            c.push(PathBuf::from(dir).join(name));
+        }
+    }
+    c.extend(LIBRARY_NAMES.iter().map(PathBuf::from));
+    c
+}
+
 fn lib() -> Result<&'static (Library, Fns)> {
     static LIB: std::sync::OnceLock<Result<(Library, Fns), String>> = std::sync::OnceLock::new();
     LIB.get_or_init(|| {
@@ -209,14 +229,15 @@ fn lib() -> Result<&'static (Library, Fns)> {
         unsafe {
             preload_vulkan_loader();
         }
-        #[cfg(any(windows, target_os = "linux"))]
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|e| e.parent().map(|d| d.to_path_buf()));
-        // Linux fixes the whole order up front, plain names included.
+        // Linux and macOS fix the full candidate order up front, plain names included.
         #[cfg(target_os = "linux")]
         let candidates = linux_candidates(exe_dir.as_deref());
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let candidates = macos_candidates(exe_dir.as_deref());
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let mut candidates = Vec::new();
         #[cfg(windows)]
         if let Some(d) = &exe_dir {
@@ -224,7 +245,7 @@ fn lib() -> Result<&'static (Library, Fns)> {
         }
         #[cfg(all(windows, debug_assertions))]
         candidates.push(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/third_party/mpv/libmpv-2.dll")));
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         candidates.extend(LIBRARY_NAMES.iter().map(PathBuf::from));
         open_library(candidates)
     })
@@ -311,6 +332,23 @@ mod windows_loader_tests {
         let _ = std::fs::remove_file(&path);
         assert!(error.contains(&*path.to_string_lossy()));
         assert!(error.contains("193"), "{error}");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_mpv_lookup_tests {
+    use super::macos_candidates;
+    use std::path::Path;
+
+    #[test]
+    fn prefers_app_bundle_frameworks_before_homebrew() {
+        let exe_dir = Path::new("/Applications/Stream Tube.app/Contents/MacOS");
+        let list = macos_candidates(Some(exe_dir));
+        assert_eq!(list[0], exe_dir.join("../Frameworks/libmpv.2.dylib"));
+        assert_eq!(list[1], exe_dir.join("libmpv.2.dylib"));
+        assert!(list.iter().any(|p| p == Path::new("/opt/homebrew/lib/libmpv.2.dylib")));
+        assert!(list.iter().any(|p| p == Path::new("/usr/local/lib/libmpv.2.dylib")));
+        assert_eq!(list.last().unwrap(), Path::new("libmpv.2.dylib"));
     }
 }
 
