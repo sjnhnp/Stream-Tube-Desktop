@@ -972,5 +972,11 @@
   "Full-resolution rendering": "全解析度渲染",
   "Render video at its native size, up to 4K, instead of downscaling it to the player. Sharper, but uses more CPU and GPU": "以影片原始尺寸（最高 4K）呈現，而不是縮小以配合播放器。更清晰，但會佔用更多 CPU 和 GPU",
   "Minimize to miniplayer / Picture-in-Picture when closing a video": "關閉影片時最小化至迷你播放器 / 子母畫面",
-  "Keep playing in the mini player after you leave a video page or close its tab. Off: stop playback.": "離開影片頁面或關閉其分頁後繼續在迷你播放器中播放。關閉：停止播放。"
+  "Keep playing in the mini player after you leave a video page or close its tab. Off: stop playback.": "離開影片頁面或關閉其分頁後繼續在迷你播放器中播放。關閉：停止播放。",
+  "Video layout": "影片版面配置",
+  "Show videos in a grid or as a list with thumbnails on the left": "以格狀卡片或左側縮圖清單的方式顯示影片",
+  "Grid": "格狀",
+  "List": "清單",
+  "Grid view": "格狀檢視",
+  "List view": "清單檢視"
 }

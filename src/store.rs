@@ -38,6 +38,8 @@ pub struct Settings {
     pub accent: u32,
     pub start_page: String,
     pub minimize_to_tray: bool,
+    /// "grid" (multi-column cards) or "list" (single-column rows with left thumbnails)
+    pub feed_layout: String,
     pub grid_columns: u32,
     pub up_next_thumbnail_width: u32,
     // Region
@@ -216,6 +218,7 @@ impl Default for Settings {
             accent: 0xff0033,
             start_page: "home".into(),
             minimize_to_tray: false,
+            feed_layout: "grid".into(),
             grid_columns: 0,
             up_next_thumbnail_width: DEFAULT_UP_NEXT_THUMBNAIL_WIDTH,
             region: "US".into(),
@@ -1930,6 +1933,16 @@ mod settings_tests {
         let off = Settings { miniplayer_on_leave: false, ..old };
         let restored = settings_from_value(serde_json::to_value(off).unwrap());
         assert!(!restored.miniplayer_on_leave);
+    }
+
+    #[test]
+    fn feed_layout_defaults_to_grid_and_round_trips() {
+        let old = settings_from_value(serde_json::json!({}));
+        assert_eq!(old.feed_layout, "grid");
+
+        let list = Settings { feed_layout: "list".into(), ..old };
+        let restored = settings_from_value(serde_json::to_value(list).unwrap());
+        assert_eq!(restored.feed_layout, "list");
     }
 
     #[test]

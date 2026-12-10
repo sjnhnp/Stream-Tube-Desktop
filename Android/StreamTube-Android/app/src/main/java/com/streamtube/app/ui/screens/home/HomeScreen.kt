@@ -63,6 +63,9 @@ import com.streamtube.app.ui.components.ShortsShelfHeader
 import com.streamtube.app.ui.components.StateMessage
 import com.streamtube.app.ui.components.VideoCard
 import com.streamtube.app.ui.components.VideoCardSkeleton
+import com.streamtube.app.ui.components.VideoLayoutToggleButton
+import com.streamtube.app.ui.components.VideoRow
+import com.streamtube.app.ui.components.VideoRowSkeleton
 import com.streamtube.app.ui.components.ThickDivider
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -262,7 +265,7 @@ fun HomeScreen() {
 
     HideOnScrollScaffold(header = {
         Column {
-            MainTopBar()
+            MainTopBar(extraActions = { VideoLayoutToggleButton() })
             ChipRow(tabs.map { stringResource(it.label) }, selected, { selected = it }, Modifier.padding(bottom = 8.dp))
         }
     }) { padding ->
@@ -324,12 +327,17 @@ fun FeedGrid(
         if (settings.hideShorts) emptyList() else visible.filterIsInstance<VideoItem>().filter { it.isShort }
     }
     val regular = remember(visible) { visible.filter { !(it is VideoItem && it.isShort) } }
-    val columns = if (settings.gridColumns > 0) GridCells.Fixed(settings.gridColumns) else GridCells.Adaptive(340.dp)
+    val isList = settings.videoLayout == "list"
+    val columns = when {
+        isList -> GridCells.Fixed(1)
+        settings.gridColumns > 0 -> GridCells.Fixed(settings.gridColumns)
+        else -> GridCells.Adaptive(340.dp)
+    }
 
     com.streamtube.app.ui.components.RefreshBox(state.refreshing, onRefresh, padding.calculateTopPadding(), Modifier.fillMaxSize()) {
         when {
             state.loading && state.items.isEmpty() -> LazyVerticalGrid(columns, contentPadding = padding, userScrollEnabled = false) {
-                items(6, span = { GridItemSpan(1) }) { VideoCardSkeleton() }
+                items(6, span = { GridItemSpan(1) }) { if (isList) VideoRowSkeleton() else VideoCardSkeleton() }
             }
             state.error != null && state.items.isEmpty() -> Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
                 ErrorState(state.error, onRetry = onRefresh)
@@ -344,11 +352,11 @@ fun FeedGrid(
                 modifier = Modifier.fillMaxSize(),
             ) {
                 val head = if (shelfShorts && shorts.isNotEmpty()) regular.take(2) else regular
-                videoItems(head, progress)
+                videoItems(head, progress, isList)
                 if (shorts.isNotEmpty()) {
                     item(span = { GridItemSpan(maxLineSpan) }, key = "shorts-shelf") { ShortsShelf(shorts) }
                 }
-                if (shelfShorts && shorts.isNotEmpty()) videoItems(regular.drop(2), progress)
+                if (shelfShorts && shorts.isNotEmpty()) videoItems(regular.drop(2), progress, isList)
                 if (state.loadingMore) item(span = { GridItemSpan(maxLineSpan) }) {
                     Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator(Modifier.width(28.dp)) }
                 }
@@ -358,10 +366,15 @@ fun FeedGrid(
     }
 }
 
-private fun LazyGridScope.videoItems(items: List<ContentItem>, progress: Map<String, Float>) {
-    items(items.size, key = { items[it].key }, contentType = { items[it]::class }) { i ->
+private fun LazyGridScope.videoItems(items: List<ContentItem>, progress: Map<String, Float>, isList: Boolean) {
+    items(
+        items.size,
+        key = { items[it].key },
+        contentType = { if (isList && items[it] is VideoItem) "VideoRow" else items[it]::class },
+    ) { i ->
         when (val item = items[i]) {
-            is VideoItem -> VideoCard(item, Modifier.animateItem(), progress = progress[item.id] ?: 0f)
+            is VideoItem -> if (isList) VideoRow(item, Modifier.animateItem(), progress = progress[item.id] ?: 0f)
+            else VideoCard(item, Modifier.animateItem(), progress = progress[item.id] ?: 0f)
             else -> ContentItemRow(item, progress)
         }
     }

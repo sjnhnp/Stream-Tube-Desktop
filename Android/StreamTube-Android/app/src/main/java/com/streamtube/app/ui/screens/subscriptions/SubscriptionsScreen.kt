@@ -61,6 +61,9 @@ import com.streamtube.app.ui.components.MainTopBar
 import com.streamtube.app.ui.components.StateMessage
 import com.streamtube.app.ui.components.VideoCard
 import com.streamtube.app.ui.components.VideoCardSkeleton
+import com.streamtube.app.ui.components.VideoLayoutToggleButton
+import com.streamtube.app.ui.components.VideoRow
+import com.streamtube.app.ui.components.VideoRowSkeleton
 import com.streamtube.app.ui.screens.home.ShortsShelf
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -132,7 +135,7 @@ fun SubscriptionsScreen() {
 
     HideOnScrollScaffold(header = {
         Column {
-            MainTopBar()
+            MainTopBar(extraActions = { VideoLayoutToggleButton() })
             val list = subs.orEmpty()
             if (list.isNotEmpty()) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -173,11 +176,16 @@ fun SubscriptionsScreen() {
                     }
                 }
                 val gridState = vm.grid
-                val columns = if (settings.gridColumns > 0) GridCells.Fixed(settings.gridColumns) else GridCells.Adaptive(340.dp)
+                val isList = settings.videoLayout == "list"
+                val columns = when {
+                    isList -> GridCells.Fixed(1)
+                    settings.gridColumns > 0 -> GridCells.Fixed(settings.gridColumns)
+                    else -> GridCells.Adaptive(340.dp)
+                }
                 com.streamtube.app.ui.components.RefreshBox(refresh.running && all.isNotEmpty(), { vm.refresh() }, padding.calculateTopPadding(), Modifier.fillMaxSize()) {
                     when {
                         feed == null || (all.isEmpty() && refresh.running) -> LazyVerticalGrid(columns, contentPadding = padding, userScrollEnabled = false) {
-                            items(4) { VideoCardSkeleton() }
+                            items(4) { if (isList) VideoRowSkeleton() else VideoCardSkeleton() }
                         }
                         visible.isEmpty() -> Box(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
                             StateMessage(Icons.Outlined.Subscriptions, "Nothing new", "Pull down to check for new videos.")
@@ -187,10 +195,16 @@ fun SubscriptionsScreen() {
                             val regular = if (chip == 3) visible else visible.filter { !it.isShort }
                             LazyVerticalGrid(columns, state = gridState, contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = 16.dp), modifier = Modifier.fillMaxSize()) {
                                 val head = if (shorts.isNotEmpty()) regular.take(3) else regular
-                                items(head, key = { it.id }) { VideoCard(it, Modifier.animateItem(), progress = progress[it.id] ?: 0f) }
+                                items(head, key = { it.id }) {
+                                    if (isList) VideoRow(it, Modifier.animateItem(), progress = progress[it.id] ?: 0f)
+                                    else VideoCard(it, Modifier.animateItem(), progress = progress[it.id] ?: 0f)
+                                }
                                 if (shorts.isNotEmpty()) {
                                     item(span = { GridItemSpan(maxLineSpan) }, key = "shelf") { ShortsShelf(shorts) }
-                                    items(regular.drop(3), key = { it.id }) { VideoCard(it, Modifier.animateItem(), progress = progress[it.id] ?: 0f) }
+                                    items(regular.drop(3), key = { it.id }) {
+                                        if (isList) VideoRow(it, Modifier.animateItem(), progress = progress[it.id] ?: 0f)
+                                        else VideoCard(it, Modifier.animateItem(), progress = progress[it.id] ?: 0f)
+                                    }
                                 }
                             }
                         }

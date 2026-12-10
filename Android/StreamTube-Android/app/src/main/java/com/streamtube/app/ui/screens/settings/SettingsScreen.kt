@@ -203,6 +203,7 @@ private fun generalItems(s: AppSettings, e: SettingsEnv): List<PrefItem> {
     val appLocale = context.resources.configuration.locales[0]
     val themes = listOf("system" to "Follow system", "light" to "Light", "dark" to "Dark")
     val starts = listOf("home" to "Home", "shorts" to "Shorts", "subscriptions" to "Subscriptions", "library" to "You")
+    val layouts = listOf("grid" to "Grid", "list" to "List")
     val columns = listOf(0 to "Automatic", 1 to "1 column", 2 to "2 columns", 3 to "3 columns", 4 to "4 columns")
     return listOf(
         PrefItem.Group("Appearance"),
@@ -218,7 +219,15 @@ private fun generalItems(s: AppSettings, e: SettingsEnv): List<PrefItem> {
         PrefItem.Toggle("Rounded thumbnails", "Thumbnails have rounded corners", "Thumbnails reach the screen edges", s.roundedThumbnails) { e.set(K.roundedThumbnails, it) },
         PrefItem.Group("Layout"),
         PrefItem.Choice("Start page", starts.map { it.second }, idx(starts, s.startPage), description = "The tab Stream Tube opens on.") { e.set(K.startPage, starts[it].first) },
-        PrefItem.Choice("Grid columns", columns.map { it.second }, idx(columns, s.gridColumns), description = "Automatic fits as many columns as the screen width allows.") { e.set(K.gridColumns, columns[it].first) },
+        PrefItem.Choice(
+            "Video layout", layouts.map { it.second }, idx(layouts, s.videoLayout),
+            description = "Show videos as large cards in a grid or compact rows with thumbnails on the left.",
+        ) { e.set(K.videoLayout, layouts[it].first) },
+        PrefItem.Choice(
+            "Grid columns", columns.map { it.second }, idx(columns, s.gridColumns),
+            description = "Automatic fits as many columns as the screen width allows.",
+            enabled = s.videoLayout != "list",
+        ) { e.set(K.gridColumns, columns[it].first) },
         PrefItem.Toggle("Navigation bar labels", "Labels are shown under the icons", "Only icons are shown", s.showNavLabels) { e.set(K.showNavLabels, it) },
         PrefItem.Group(context.getString(R.string.settings_language_group)),
         PrefItem.Action(

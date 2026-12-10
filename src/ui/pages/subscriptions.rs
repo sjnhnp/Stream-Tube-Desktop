@@ -44,6 +44,7 @@ pub struct FeedPage {
     scroll: ListState,
     rows: Arc<Vec<SubscriptionRow>>,
     row_width: Pixels,
+    row_list: bool,
     loading_older: bool,
 }
 
@@ -59,6 +60,7 @@ impl FeedPage {
             scroll: ListState::new(0, ListAlignment::Top, px(200.)),
             rows: Arc::new(Vec::new()),
             row_width: px(0.),
+            row_list: false,
             loading_older: false,
         };
         s.load_cached();
@@ -236,8 +238,9 @@ impl FeedPage {
         }).detach();
     }
 
-    fn update_rows(&mut self, rows: Vec<SubscriptionRow>, width: Pixels, window: &mut Window, cx: &Context<Self>) {
-        if self.rows.as_ref() == &rows && self.row_width == width {
+    fn update_rows(&mut self, rows: Vec<SubscriptionRow>, width: Pixels, list_mode: bool, window: &mut Window, cx: &Context<Self>) {
+        let geometry_changed = self.row_width != width || self.row_list != list_mode;
+        if self.rows.as_ref() == &rows && !geometry_changed {
             return;
         }
         let old = self.rows.len();
@@ -246,14 +249,19 @@ impl FeedPage {
         if old != new {
             self.scroll.splice(shared..old, new - shared);
         }
-        if self.row_width != width {
+        if geometry_changed {
             self.scroll.remeasure();
         } else if let Some(first) = self.rows.iter().zip(&rows).position(|(old, new)| old != new) {
             self.scroll.remeasure_items(first..shared);
         }
         self.rows = Arc::new(rows);
         self.row_width = width;
-        let estimate = width * (9. / 16.) + window.rem_size() * 7.0 + grid_row_gap();
+        self.row_list = list_mode;
+        let estimate = if list_mode {
+            width * (9. / 16.) + list_row_gap()
+        } else {
+            width * (9. / 16.) + window.rem_size() * 7.0 + grid_row_gap()
+        };
         let state = self.scroll.clone();
         let entity = cx.entity_id();
         window.on_next_frame(move |_, cx| {
@@ -274,6 +282,10 @@ impl Render for FeedPage {
         let width = content_width(cx);
         let min_width = if self.kind == Kind::Shorts { 200.0 } else { 300.0 };
         let (columns, card_w) = grid_columns(width, min_width, window.rem_size());
+        let list_mode = s.feed_layout == "list" && self.kind != Kind::Shorts;
+        let thumb_w = list_thumb_width(width);
+        let effective_columns = if list_mode { 1 } else { columns };
+        let effective_width = if list_mode { thumb_w } else { card_w };
         if store::subscriptions().is_empty() && !crate::api::auth::signed_in() {
             return div().size_full().p_6().child(
                     div()
@@ -327,6 +339,20 @@ impl Render for FeedPage {
                     .when_some(self.feed.updated_at.filter(|_| !self.refreshing), |d, t| d.child(div().text_xs().text_color(p.text2).child(tf!("Updated {0}", crate::api::json::relative_from_ts(t)))))
                     .when(self.refreshing, |d| d.child(div().text_xs().text_color(p.text2).child(if total == 0 { t("Refreshing…").to_string() } else { tf!("Refreshing {0}/{1}…", done, total) })))
                     .child(
+                        pill(
+                            "feed-layout",
+                            Some(if s.feed_layout == "list" { "layout-grid" } else { "list" }),
+                            if s.feed_layout == "list" { "Grid view" } else { "List view" },
+                            cx,
+                        )
+                        .on_click(|_, _, cx| {
+                            store::update_settings(|s| {
+                                s.feed_layout = if s.feed_layout == "list" { "grid".into() } else { "list".into() };
+                            });
+                            crate::ui::app::refresh_all_pages(cx);
+                        }),
+                    )
+                    .child(
                         pill("hide-watched", Some(if s.hide_watched_in_feed { "eye-off" } else { "eye" }), if s.hide_watched_in_feed { "Watched hidden" } else { "Hide watched" }, cx).on_click(|_, _, cx| {
                             store::update_settings(|s| s.hide_watched_in_feed ^= true);
                             cx.refresh_windows();
@@ -346,8 +372,8 @@ impl Render for FeedPage {
                 Kind::Shorts => v.is_short,
                 Kind::Live => v.is_live || v.is_upcoming,
             });
-        let rows = subscription_rows(filtered, columns, s.feed_group_by_day && kind != Kind::Shorts, crate::api::json::now());
-        self.update_rows(rows, card_w, window, cx);
+        let rows = subscription_rows(filtered, effective_columns, s.feed_group_by_day && kind != Kind::Shorts, crate::api::json::now());
+        self.update_rows(rows, effective_width, list_mode, window, cx);
 
         let rows = self.rows.clone();
         let body = if rows.is_empty() {
@@ -376,14 +402,25 @@ impl Render for FeedPage {
                 match &rows[index] {
                     SubscriptionRow::Heading(label) => div().pb_4().pt_2().child(section_title(t(label), cx)).into_any_element(),
                     SubscriptionRow::Videos(indices) => {
-                        let cards = indices.iter().map(|&index| {
-                            if kind == Kind::Shorts {
-                                shorts_card(&videos[index], card_w, cx)
-                            } else {
-                                video_card(&videos[index], card_w, true, cx)
-                            }
-                        }).collect();
-                        grid(cards, width).flex_nowrap().pb(grid_row_gap()).into_any_element()
+                        if list_mode {
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(list_row_gap())
+                                .w_full()
+                                .pb(list_row_gap())
+                                .children(indices.iter().map(|&index| video_row(&videos[index], thumb_w, cx)))
+                                .into_any_element()
+                        } else {
+                            let cards = indices.iter().map(|&index| {
+                                if kind == Kind::Shorts {
+                                    shorts_card(&videos[index], card_w, cx)
+                                } else {
+                                    video_card(&videos[index], card_w, true, cx)
+                                }
+                            }).collect();
+                            grid(cards, width).flex_nowrap().pb(grid_row_gap()).into_any_element()
+                        }
                     }
                 }
             }).absolute().inset_0().px_6().into_any_element()
@@ -458,6 +495,7 @@ mod feed_selection_tests {
             scroll: ListState::new(0, ListAlignment::Top, px(200.)),
             rows: Arc::new(Vec::new()),
             row_width: px(0.),
+            row_list: false,
             loading_older: false,
         };
 

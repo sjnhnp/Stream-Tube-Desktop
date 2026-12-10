@@ -98,6 +98,7 @@ import com.streamtube.app.ui.components.shimmer
 import com.streamtube.app.ui.components.VerifiedBadge
 import com.streamtube.app.ui.components.VideoCard
 import com.streamtube.app.ui.components.VideoCardSkeleton
+import com.streamtube.app.ui.components.VideoRow
 import com.streamtube.app.ui.components.VideoRowSkeleton
 import com.streamtube.app.ui.components.rememberRichText
 import com.streamtube.app.ui.describe
@@ -359,15 +360,17 @@ private fun TabContent(vm: ChannelViewModel, tab: ChannelTab, d: ChannelDetails)
             .filter { f == null || f.allows(it, allowShorts = true) }
     }
     val isShorts = tab.name == "Shorts"
+    val isList = !isShorts && settings.videoLayout == "list"
     val gridState = rememberLazyGridState()
     gridState.OnNearEnd { pager.loadMore() }
     when {
-        state.loading && items.isEmpty() -> Column { repeat(4) { if (isShorts) VideoRowSkeleton() else VideoCardSkeleton() } }
+        state.loading && items.isEmpty() -> Column { repeat(4) { if (isShorts || isList) VideoRowSkeleton() else VideoCardSkeleton() } }
         state.error != null && items.isEmpty() -> ErrorState(state.error!!, onRetry = { pager.load(refresh = true) })
         state.loaded && items.isEmpty() -> StateMessage(Icons.Outlined.VideoLibrary, "Nothing here", "This channel has no ${tab.name.lowercase()} yet.")
         else -> {
             val columns = when {
                 isShorts -> GridCells.Adaptive(120.dp)
+                isList -> GridCells.Fixed(1)
                 settings.gridColumns > 0 -> GridCells.Fixed(settings.gridColumns)
                 else -> GridCells.Adaptive(340.dp)
             }
@@ -380,7 +383,11 @@ private fun TabContent(vm: ChannelViewModel, tab: ChannelTab, d: ChannelDetails)
             ) {
                 items(items.size, key = { items[it].key }) { i ->
                     when (val item = items[i]) {
-                        is VideoItem -> if (isShorts) ShortCard(item.copy(isShort = true), shorts.map { it.copy(isShort = true) }) else VideoCard(item, progress = progress[item.id] ?: 0f)
+                        is VideoItem -> when {
+                            isShorts -> ShortCard(item.copy(isShort = true), shorts.map { it.copy(isShort = true) })
+                            isList -> VideoRow(item, progress = progress[item.id] ?: 0f)
+                            else -> VideoCard(item, progress = progress[item.id] ?: 0f)
+                        }
                         else -> ContentItemRow(item, progress)
                     }
                 }

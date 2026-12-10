@@ -158,7 +158,7 @@ pub struct HomePage {
     scroll: ListState,
     chip_scroll: ScrollHandle,
     rows: Arc<Vec<FeedRow>>,
-    row_size: (Pixels, Pixels),
+    row_size: (Pixels, Pixels, bool),
     serial: u64,
     /// redraws the music mode button when the mode changes elsewhere
     _music: Subscription,
@@ -167,13 +167,14 @@ pub struct HomePage {
 #[derive(PartialEq)]
 enum FeedRow {
     Cards { indices: Vec<usize>, gap: Pixels },
+    List { index: usize, gap: Pixels },
     Shorts { indices: Vec<usize>, gap: Pixels },
     Loading { gap: Pixels },
 }
 
-fn feed_rows(items: &[Item], settings: &store::Settings, columns: usize, width: Pixels, rem: Pixels, cx: &App) -> Vec<FeedRow> {
+fn feed_rows(items: &[Item], settings: &store::Settings, columns: usize, width: Pixels, rem: Pixels, list_mode: bool, cx: &App) -> Vec<FeedRow> {
     let shorts_count = ((f32::from(width + rem) / f32::from(px(200.) + rem)).ceil() as usize).clamp(1, 8);
-    let row_gap = grid_row_gap();
+    let row_gap = if list_mode { list_row_gap() } else { grid_row_gap() };
     let section_gap = rem * 2.0;
     let mut cards = Vec::new();
     let mut shorts = Vec::new();
@@ -196,12 +197,35 @@ fn feed_rows(items: &[Item], settings: &store::Settings, columns: usize, width: 
         cards.push(index);
     }
 
+    let mut rows = Vec::new();
+    if list_mode {
+        let split = cards.len().min(6);
+        let (first, rest) = cards.split_at(split);
+        for (i, &index) in first.iter().enumerate() {
+            let gap = if i + 1 < first.len() {
+                row_gap
+            } else if !shorts.is_empty() || !rest.is_empty() {
+                section_gap
+            } else {
+                px(0.)
+            };
+            rows.push(FeedRow::List { index, gap });
+        }
+        if !shorts.is_empty() {
+            rows.push(FeedRow::Shorts { indices: shorts, gap: if rest.is_empty() { px(0.) } else { section_gap } });
+        }
+        for (i, &index) in rest.iter().enumerate() {
+            let gap = if i + 1 < rest.len() { row_gap } else { px(0.) };
+            rows.push(FeedRow::List { index, gap });
+        }
+        return rows;
+    }
+
     // about 12 cards before the Shorts shelf, in whole rows: 12 leaves a ragged
     // third row at 5 or 7 columns (#480)
     let columns = columns.max(1);
     let split = cards.len().min(12usize.div_ceil(columns) * columns);
     let (first, rest) = cards.split_at(split);
-    let mut rows = Vec::new();
     for (index, row) in first.chunks(columns).enumerate() {
         let gap = if index + 1 < first.len().div_ceil(columns) {
             row_gap
@@ -222,12 +246,17 @@ fn feed_rows(items: &[Item], settings: &store::Settings, columns: usize, width: 
     rows
 }
 
-fn render_feed_row(row: &FeedRow, items: &[Item], card_width: Pixels, cx: &mut App) -> AnyElement {
+fn render_feed_row(row: &FeedRow, items: &[Item], card_width: Pixels, thumb_width: Pixels, cx: &mut App) -> AnyElement {
     match row {
         FeedRow::Cards { indices, gap } => grid(
             indices.iter().map(|&index| grid_item(&items[index], card_width, true, cx)).collect(),
             card_width,
         ).flex_nowrap().pb(*gap).into_any_element(),
+        FeedRow::List { index, gap } => div()
+            .w_full()
+            .pb(*gap)
+            .child(list_item(&items[*index], thumb_width, true, cx))
+            .into_any_element(),
         FeedRow::Shorts { indices, gap } => {
             let p = pal(cx);
             div()
@@ -256,7 +285,7 @@ impl HomePage {
             scroll: ListState::new(0, ListAlignment::Top, px(0.)),
             chip_scroll: ScrollHandle::new(),
             rows: Arc::default(),
-            row_size: (px(0.), px(0.)),
+            row_size: (px(0.), px(0.), false),
             serial: 0,
             _music: cx.observe_global::<crate::ui::music::MusicMode>(|this, cx| {
                 if this.chip == MUSIC_CHIP {
@@ -472,8 +501,8 @@ impl HomePage {
         .detach();
     }
 
-    fn sync_rows(&mut self, rows: Vec<FeedRow>, card_width: Pixels, rem: Pixels, window: &Window, cx: &Context<Self>) -> bool {
-        let geometry_changed = self.row_size != (card_width, rem);
+    fn sync_rows(&mut self, rows: Vec<FeedRow>, row_width: Pixels, rem: Pixels, list_mode: bool, window: &Window, cx: &Context<Self>) -> bool {
+        let geometry_changed = self.row_size != (row_width, rem, list_mode);
         if !geometry_changed && self.rows.as_ref() == &rows {
             return false;
         }
@@ -490,13 +519,17 @@ impl HomePage {
             self.scroll.remeasure_items(first_changed..shared);
         }
         self.rows = Arc::new(rows);
-        self.row_size = (card_width, rem);
+        self.row_size = (row_width, rem, list_mode);
 
         // Width changes clear the list's estimates during layout. Seed any still
         // unmeasured rows after that layout so the scrollbar can reach the end.
         let state = self.scroll.clone();
         let entity = cx.entity_id();
-        let estimate = card_width * (9. / 16.) + rem * 7.0 + grid_row_gap();
+        let estimate = if list_mode {
+            row_width * (9. / 16.) + list_row_gap()
+        } else {
+            row_width * (9. / 16.) + rem * 7.0 + grid_row_gap()
+        };
         window.on_next_frame(move |_, cx| {
             state.with_uniform_item_height(estimate);
             cx.notify(entity);
@@ -511,7 +544,10 @@ impl Render for HomePage {
         let s = store::settings_snapshot();
         let rem = window.rem_size();
         let width = content_width(cx);
+        let list_mode = s.feed_layout == "list";
         let (columns, card_width) = grid_columns(width, 300.0, rem);
+        let thumb_width = list_thumb_width(width);
+        let row_width = if list_mode { thumb_width } else { card_width };
         let mut chips: Vec<AnyElement> = vec![
             chip(
                 "chip-all",
@@ -570,34 +606,55 @@ impl Render for HomePage {
             Load::Error(e) => message(error_state(e, cx).into_any_element()),
             Load::Ready(items) => {
                 let items = items.clone();
-                let mut rows = feed_rows(&items, &s, columns, width, rem, cx);
+                let mut rows = feed_rows(&items, &s, columns, width, rem, list_mode, cx);
                 if rows.is_empty() && self.continuation.is_none() {
                     message(empty_state("tv", "Nothing here yet", "", cx).into_any_element())
                 } else {
                     if self.loading_more {
                         rows.push(FeedRow::Loading { gap: rem * 6.0 });
-                    } else if let Some(FeedRow::Cards { gap, .. } | FeedRow::Shorts { gap, .. }) = rows.last_mut() {
+                    } else if let Some(FeedRow::Cards { gap, .. } | FeedRow::List { gap, .. } | FeedRow::Shorts { gap, .. }) = rows.last_mut() {
                         // Include the bottom margin in the last item's measured height
                         // so jumping to the end also reveals the last card's metadata.
                         *gap += rem * 6.0;
                     }
-                    let changed = self.sync_rows(rows, card_width, rem, window, cx);
+                    let changed = self.sync_rows(rows, row_width, rem, list_mode, window, cx);
                     if !changed && !self.loading_more && self.continuation.is_some() && near_bottom(&self.scroll, 900.0) {
                         self.loading_more = true;
                         cx.defer_in_entity(|page, cx| page.load_more(cx));
                         cx.notify();
                     }
                     let rows = self.rows.clone();
-                    list(self.scroll.clone(), move |index, _, cx| render_feed_row(&rows[index], &items, card_width, cx))
+                    list(self.scroll.clone(), move |index, _, cx| render_feed_row(&rows[index], &items, card_width, thumb_width, cx))
                         .absolute().inset_0().px_6().pt_2().into_any_element()
                 }
             }
         };
+        let toggle_label = if list_mode { "Grid view" } else { "List view" };
+        let layout_toggle = icon_button(
+            "home-layout-toggle",
+            if list_mode { "layout-grid" } else { "list" },
+            cx,
+        )
+        .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(t(toggle_label)).build(window, cx))
+        .on_click(|_, _, cx| {
+            store::update_settings(|s| {
+                s.feed_layout = if s.feed_layout == "list" { "grid".into() } else { "list".into() };
+            });
+            crate::ui::app::refresh_all_pages(cx);
+        });
         div()
             .size_full()
             .flex()
             .flex_col()
-            .child(chip_row("home-chips", &self.chip_scroll, chips, cx.entity_id(), cx).py_3().bg(p.bg))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .bg(p.bg)
+                    .child(div().flex_1().min_w_0().child(chip_row("home-chips", &self.chip_scroll, chips, cx.entity_id(), cx).py_3()))
+                    .child(div().flex_none().pr_6().child(layout_toggle)),
+            )
             .child(scroll_viewport("home-scroll", &self.scroll, body, window, cx))
     }
 }

@@ -108,6 +108,7 @@ import com.streamtube.app.ui.components.VerifiedBadge
 import com.streamtube.app.ui.components.VideoCard
 import com.streamtube.app.ui.components.VideoRow
 import com.streamtube.app.ui.components.VideoCardSkeleton
+import com.streamtube.app.ui.components.VideoRowSkeleton
 import com.streamtube.app.ui.components.rememberBranding
 import com.streamtube.app.ui.components.rememberRichText
 import com.streamtube.app.ui.components.shimmer
@@ -266,8 +267,12 @@ fun WatchDetails(
             }
         }
         if (!settings.hideRelated) {
-            if (d == null && state.error == null) items(3) { VideoCardSkeleton() }
-            items(related, key = { "r" + it.id }) { r -> VideoCard(r, Modifier.animateItem()) }
+            val isList = settings.videoLayout == "list"
+            if (d == null && state.error == null) items(3) { if (isList) VideoRowSkeleton() else VideoCardSkeleton() }
+            items(related, key = { "r" + it.id }) { r ->
+                if (isList) VideoRow(r, Modifier.animateItem())
+                else VideoCard(r, Modifier.animateItem())
+            }
         }
     }
 }

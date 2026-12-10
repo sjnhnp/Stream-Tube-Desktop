@@ -63,7 +63,7 @@ class NewFeaturesTest {
 
     @Test fun everySettingHasAnIcon() {
         val titles = listOf(
-            "Theme", "Pure black dark theme", "Material You colors", "Rounded thumbnails", "Start page", "Grid columns", "Navigation bar labels",
+            "Theme", "Pure black dark theme", "Material You colors", "Rounded thumbnails", "Start page", "Video layout", "Grid columns", "Navigation bar labels",
             "YouTube language", "Region", "Home feed", "Hide Explore chips", "Hide Shorts", "Hide live streams", "Hide upcoming / premieres",
             "Hide watched videos", "Hide channel avatars", "Hide view counts", "Hide subscriber counts", "Hide comments", "Hide related videos",
             "Hide description", "Hide chapters", "Default quality on Wi-Fi", "Preferred codec", "Default speed", "Autoplay next video",

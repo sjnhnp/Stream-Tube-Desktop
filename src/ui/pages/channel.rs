@@ -358,16 +358,35 @@ impl Render for ChannelPage {
                     .on_click(cx.listener(move |this, _, _, cx| this.select_tab(i, cx))),
             );
         }
-        tabs = tabs.child(
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .w(px(220.))
-                .child(icon("search").size_4().text_color(p.text2))
-                .child(Input::new(&self.search).appearance(false).cleanable(true)),
-        );
         let tab_kind = d.tabs.get(self.tab).map(|t| t.kind.clone()).unwrap_or_default();
+        let list_mode = s.feed_layout == "list";
+        tabs = tabs
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .w(px(220.))
+                    .child(icon("search").size_4().text_color(p.text2))
+                    .child(Input::new(&self.search).appearance(false).cleanable(true)),
+            )
+            .when(tab_kind != "shorts" || self.searching.is_some(), |d| {
+                let toggle_label = if list_mode { "Grid view" } else { "List view" };
+                d.child(div().flex_1()).child(
+                    icon_button(
+                        "channel-layout-toggle",
+                        if list_mode { "layout-grid" } else { "list" },
+                        cx,
+                    )
+                    .tooltip(move |window, cx| gpui_kit::component::tooltip::Tooltip::new(t(toggle_label)).build(window, cx))
+                    .on_click(|_, _, cx| {
+                        store::update_settings(|s| {
+                            s.feed_layout = if s.feed_layout == "list" { "grid".into() } else { "list".into() };
+                        });
+                        crate::ui::app::refresh_all_pages(cx);
+                    }),
+                )
+            });
         let body: AnyElement = match &self.tab_items {
             Load::Loading => spinner(cx).into_any_element(),
             Load::Error(e) => error_state(e, cx).into_any_element(),
@@ -387,8 +406,19 @@ impl Render for ChannelPage {
                     let (_, w) = grid_columns(width, 200.0, window.rem_size());
                     grid(items.iter().filter_map(|i| i.as_video()).map(|v| shorts_card(v, w, cx)).collect(), width).into_any_element()
                 } else {
-                    let (_, w) = grid_columns(width, 280.0, window.rem_size());
-                    let mut col = div().flex().flex_col().gap_6().child(grid(items.iter().map(|i| grid_item(i, w, tab_kind == "featured" || self.searching.is_some(), cx)).collect(), width));
+                    let show_channel = tab_kind == "featured" || self.searching.is_some();
+                    let mut col = div().flex().flex_col().gap_6().child(if list_mode {
+                        let thumb_w = list_thumb_width(width);
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(list_row_gap())
+                            .w_full()
+                            .children(items.iter().map(|i| list_item(i, thumb_w, show_channel, cx)))
+                    } else {
+                        let (_, w) = grid_columns(width, 280.0, window.rem_size());
+                        grid(items.iter().map(|i| grid_item(i, w, show_channel, cx)).collect(), width)
+                    });
                     if self.loading_more {
                         col = col.child(spinner(cx));
                     }

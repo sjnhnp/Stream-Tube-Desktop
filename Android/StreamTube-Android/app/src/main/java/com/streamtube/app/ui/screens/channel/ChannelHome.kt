@@ -68,7 +68,8 @@ internal fun HomeTab(vm: ChannelViewModel, d: ChannelDetails) {
     val progress by vm.progress.collectAsState()
     val settings = LocalSettings.current
     // Personal touch: each channel's Home can be browsed as carousels (like YouTube) or as one list.
-    var asList by rememberSaveable(d.id) { mutableStateOf(false) }
+    val isListDefault = settings.videoLayout == "list"
+    var asList by rememberSaveable(d.id, isListDefault) { mutableStateOf(isListDefault) }
     val home = state.home
     when {
         home == null && state.error != null -> ErrorState(state.error!!, onRetry = { vm.loadHome(d.id, force = true) })
@@ -78,7 +79,8 @@ internal fun HomeTab(vm: ChannelViewModel, d: ChannelDetails) {
             home.featured?.let { f ->
                 item(key = "featured") {
                     val v = f.copy(channelAvatar = f.channelAvatar ?: d.avatar, channelName = f.channelName.ifBlank { d.name }, channelUrl = f.channelUrl.ifBlank { d.url })
-                    VideoCard(v, progress = progress[v.id] ?: 0f)
+                    if (isListDefault) VideoRow(v, progress = progress[v.id] ?: 0f)
+                    else VideoCard(v, progress = progress[v.id] ?: 0f)
                 }
             }
             item(key = "layout") {

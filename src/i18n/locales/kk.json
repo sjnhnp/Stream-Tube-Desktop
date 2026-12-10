@@ -972,5 +972,11 @@
   "Full-resolution rendering": "Толық ажыратымдылықта көрсету",
   "Render video at its native size, up to 4K, instead of downscaling it to the player. Sharper, but uses more CPU and GPU": "Бейнені ойнатқышқа сыйдыру үшін кішірейтпей, 4K-қа дейінгі бастапқы өлшемінде көрсету. Анығырақ, бірақ CPU мен GPU көбірек жұмсалады",
   "Minimize to miniplayer / Picture-in-Picture when closing a video": "Видеоны жапқанда шағын ойнатқышқа / сурет ішіндегі суретке кішірейту",
-  "Keep playing in the mini player after you leave a video page or close its tab. Off: stop playback.": "Видео бетінен шыққаннан немесе оның қойындысын жапқаннан кейін шағын ойнатқышта ойнатуды жалғастыру. Өшірулі: ойнатуды тоқтату."
+  "Keep playing in the mini player after you leave a video page or close its tab. Off: stop playback.": "Видео бетінен шыққаннан немесе оның қойындысын жапқаннан кейін шағын ойнатқышта ойнатуды жалғастыру. Өшірулі: ойнатуды тоқтату.",
+  "Video layout": "Бейне орналасуы",
+  "Show videos in a grid or as a list with thumbnails on the left": "Бейнелерді тор немесе сол жақта нобайы бар тізім ретінде көрсету",
+  "Grid": "Тор",
+  "List": "Тізім",
+  "Grid view": "Тор көрінісі",
+  "List view": "Тізім көрінісі"
 }

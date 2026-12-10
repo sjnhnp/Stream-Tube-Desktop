@@ -972,5 +972,11 @@
   "Full-resolution rendering": "Rendu en pleine résolution",
   "Render video at its native size, up to 4K, instead of downscaling it to the player. Sharper, but uses more CPU and GPU": "Afficher la vidéo à sa taille native, jusqu'à 4K, au lieu de la réduire à la taille du lecteur. Plus net, mais utilise plus de CPU et de GPU",
   "Minimize to miniplayer / Picture-in-Picture when closing a video": "Réduire dans le mini-lecteur / Picture-in-Picture à la fermeture d'une vidéo",
-  "Keep playing in the mini player after you leave a video page or close its tab. Off: stop playback.": "Continuer la lecture dans le mini-lecteur après avoir quitté une vidéo ou fermé son onglet. Désactivé : arrêter la lecture."
+  "Keep playing in the mini player after you leave a video page or close its tab. Off: stop playback.": "Continuer la lecture dans le mini-lecteur après avoir quitté une vidéo ou fermé son onglet. Désactivé : arrêter la lecture.",
+  "Video layout": "Disposition des vidéos",
+  "Show videos in a grid or as a list with thumbnails on the left": "Afficher les vidéos en grille ou en liste avec les miniatures à gauche",
+  "Grid": "Grille",
+  "List": "Liste",
+  "Grid view": "Vue en grille",
+  "List view": "Vue en liste"
 }

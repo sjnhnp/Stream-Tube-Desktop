@@ -972,5 +972,11 @@
   "Full-resolution rendering": "Рендеринг в полном разрешении",
   "Render video at its native size, up to 4K, instead of downscaling it to the player. Sharper, but uses more CPU and GPU": "Показывать видео в исходном размере, до 4K, не уменьшая его под плеер. Четче, но нагружает процессор и видеокарту",
   "Minimize to miniplayer / Picture-in-Picture when closing a video": "Сворачивать в мини-плеер / «картинку в картинке» при закрытии видео",
-  "Keep playing in the mini player after you leave a video page or close its tab. Off: stop playback.": "Продолжать воспроизведение в мини-плеере после ухода со страницы видео или закрытия вкладки. Выкл.: остановить воспроизведение."
+  "Keep playing in the mini player after you leave a video page or close its tab. Off: stop playback.": "Продолжать воспроизведение в мини-плеере после ухода со страницы видео или закрытия вкладки. Выкл.: остановить воспроизведение.",
+  "Video layout": "Макет видео",
+  "Show videos in a grid or as a list with thumbnails on the left": "Показывать видео сеткой или списком с миниатюрами слева",
+  "Grid": "Сетка",
+  "List": "Список",
+  "Grid view": "Вид сеткой",
+  "List view": "Вид списком"
 }

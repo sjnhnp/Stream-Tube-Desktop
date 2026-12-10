@@ -644,11 +644,16 @@ pub fn shorts_card(v: &VideoItem, width: Pixels, cx: &mut App) -> AnyElement {
 // ───────────────────────── list row (search results) ─────────────────────────
 
 pub fn video_row(v: &VideoItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
+    video_row_with(v, thumb_w, true, cx)
+}
+
+pub fn video_row_with(v: &VideoItem, thumb_w: Pixels, show_channel: bool, cx: &mut App) -> AnyElement {
     let p = pal(cx);
     let (title, thumb) = branded(v, cx);
     let route = watch_route(v);
     let channel_route = v.channel_id.clone().map(Route::Channel);
     let meta = meta_line(v);
+    let show_avatar = !store::settings_snapshot().hide_channel_avatars;
     div()
         .id(SharedString::from(format!("vr-{}", v.id)))
         .on_hover(prefetch_hover(&v.id))
@@ -684,7 +689,7 @@ pub fn video_row(v: &VideoItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
                 )
                 .child(div().text_xs().text_color(p.text2).child(meta))
                 .children(members_only_label(v, p))
-                .when(!v.channel_name.is_empty(), |d| {
+                .when(show_channel && !v.channel_name.is_empty(), |d| {
                     let cr = channel_route.clone();
                     d.child(
                         div()
@@ -705,7 +710,7 @@ pub fn video_row(v: &VideoItem, thumb_w: Pixels, cx: &mut App) -> AnyElement {
                                     navigate(r, window, cx);
                                 }
                             })
-                            .child(avatar(v.channel_avatar.as_deref(), px(24.), &v.channel_name, cx))
+                            .when(show_avatar, |d| d.child(avatar(v.channel_avatar.as_deref(), px(24.), &v.channel_name, cx)))
                             .child(gpui_kit::base::SelectableText::new(SharedString::from(format!("vrcn-{}", v.id)), v.channel_name.clone())),
                     )
                 })
@@ -1160,6 +1165,29 @@ pub fn grid_item(item: &Item, width: Pixels, show_channel: bool, cx: &mut App) -
         Item::Channel(c) => channel_card(c, width, cx),
         Item::Playlist(p) => playlist_card(p, width, cx),
     }
+}
+
+/// Renders any item in a list row (thumbnail on the left).
+pub fn list_item(item: &Item, thumb_w: Pixels, show_channel: bool, cx: &mut App) -> AnyElement {
+    match item {
+        Item::Video(v) => video_row_with(v, thumb_w, show_channel, cx),
+        Item::Channel(c) => channel_row(c, thumb_w, cx),
+        Item::Playlist(p) => playlist_row(p, thumb_w, cx),
+    }
+}
+
+/// Thumbnail width for list-view rows.
+pub fn list_thumb_width(avail: Pixels) -> Pixels {
+    let w: f32 = avail.into();
+    px((w * 0.28).clamp(180.0, 320.0).floor())
+}
+
+pub fn list_row_gap() -> Pixels {
+    px(match store::settings_snapshot().density.as_str() {
+        "compact" => 12.,
+        "comfortable" => 24.,
+        _ => 16.,
+    })
 }
 
 /// Grid layout: computes columns from available width.

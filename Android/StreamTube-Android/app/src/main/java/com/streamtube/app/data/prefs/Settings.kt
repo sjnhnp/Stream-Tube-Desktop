@@ -66,6 +66,8 @@ data class AppSettings(
     val accent: Long = 0xFFFF0033,
     val roundedThumbnails: Boolean = true,
     val startPage: String = "home",
+    /** How video feeds display thumbnails: "grid" (large cards) or "list" (compact horizontal rows). */
+    val videoLayout: String = "grid",
     val gridColumns: Int = 0,
     val showNavLabels: Boolean = true,
     val region: String = "",
@@ -173,6 +175,7 @@ object K {
     val accent = longPreferencesKey("accent")
     val roundedThumbnails = booleanPreferencesKey("rounded_thumbnails")
     val startPage = stringPreferencesKey("start_page")
+    val videoLayout = stringPreferencesKey("video_layout")
     val gridColumns = intPreferencesKey("grid_columns")
     val showNavLabels = booleanPreferencesKey("show_nav_labels")
     val region = stringPreferencesKey("region")
@@ -279,6 +282,7 @@ fun Preferences.toSettings(lowRam: Boolean = false, fixedOrientation: Boolean = 
         accent = this[K.accent] ?: d.accent,
         roundedThumbnails = this[K.roundedThumbnails] ?: d.roundedThumbnails,
         startPage = this[K.startPage] ?: d.startPage,
+        videoLayout = this[K.videoLayout] ?: d.videoLayout,
         gridColumns = this[K.gridColumns] ?: d.gridColumns,
         showNavLabels = this[K.showNavLabels] ?: d.showNavLabels,
         region = this[K.region] ?: d.region,

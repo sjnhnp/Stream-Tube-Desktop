@@ -23,7 +23,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
+import androidx.compose.material.icons.automirrored.outlined.ViewList
 import androidx.compose.material.icons.filled.Sensors
+import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -447,4 +449,21 @@ fun ThickDivider() {
 @Composable
 fun OutlinedPill(text: String, onClick: () -> Unit) {
     OutlinedButton(onClick = onClick, shape = RoundedCornerShape(18.dp)) { Text(text) }
+}
+
+/** One-tap switch between Grid cards and compact List rows in top bars. */
+@Composable
+fun VideoLayoutToggleButton() {
+    val c = LocalContainer.current
+    val s = LocalSettings.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val isList = s.videoLayout == "list"
+    IconButton(onClick = {
+        scope.launch { c.settings.set(com.streamtube.app.data.prefs.K.videoLayout, if (isList) "grid" else "list") }
+    }) {
+        Icon(
+            if (isList) Icons.Outlined.GridView else Icons.AutoMirrored.Outlined.ViewList,
+            contentDescription = if (isList) "Switch to grid view" else "Switch to list view",
+        )
+    }
 }

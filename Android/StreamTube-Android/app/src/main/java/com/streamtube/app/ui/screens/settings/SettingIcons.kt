@@ -3,6 +3,7 @@ package com.streamtube.app.ui.screens.settings
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Comment
 import androidx.compose.material.icons.automirrored.outlined.Label
+import androidx.compose.material.icons.automirrored.outlined.ViewList
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.Backup
@@ -82,6 +83,7 @@ private val RULES: List<Pair<List<String>, () -> ImageVector>> = listOf(
     listOf("theme") to { Icons.Outlined.DarkMode },
     listOf("rounded") to { Icons.Outlined.RoundedCorner },
     listOf("start page") to { Icons.Outlined.Home },
+    listOf("video layout") to { Icons.AutoMirrored.Outlined.ViewList },
     listOf("grid") to { Icons.Outlined.GridView },
     listOf("navigation bar") to { Icons.AutoMirrored.Outlined.Label },
     listOf("caption size") to { Icons.Outlined.FormatSize },

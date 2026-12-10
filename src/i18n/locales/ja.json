@@ -972,5 +972,11 @@
   "Full-resolution rendering": "フル解像度でレンダリング",
   "Render video at its native size, up to 4K, instead of downscaling it to the player. Sharper, but uses more CPU and GPU": "プレーヤーに合わせて縮小せず、最大4Kの元のサイズで動画を描画します。より鮮明ですが、CPUとGPUを多く使います",
   "Minimize to miniplayer / Picture-in-Picture when closing a video": "動画を閉じるときにミニプレーヤー / ピクチャーインピクチャーに最小化",
-  "Keep playing in the mini player after you leave a video page or close its tab. Off: stop playback.": "動画ページを離れたりタブを閉じた後もミニプレーヤーで再生を続けます。オフ：再生を停止します。"
+  "Keep playing in the mini player after you leave a video page or close its tab. Off: stop playback.": "動画ページを離れたりタブを閉じた後もミニプレーヤーで再生を続けます。オフ：再生を停止します。",
+  "Video layout": "動画レイアウト",
+  "Show videos in a grid or as a list with thumbnails on the left": "動画をグリッド表示または左側にサムネイルを置いたリスト表示にします",
+  "Grid": "グリッド",
+  "List": "リスト",
+  "Grid view": "グリッド表示",
+  "List view": "リスト表示"
 }

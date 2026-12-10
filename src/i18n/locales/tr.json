@@ -972,5 +972,11 @@
   "Full-resolution rendering": "Tam çözünürlükte işleme",
   "Render video at its native size, up to 4K, instead of downscaling it to the player. Sharper, but uses more CPU and GPU": "Videoyu oynatıcıya sığdırmak için küçültmek yerine kendi boyutunda, 4K'ya kadar işle. Daha net, ancak daha fazla CPU ve GPU kullanır",
   "Minimize to miniplayer / Picture-in-Picture when closing a video": "Video kapatılırken mini oynatıcıya / resim içinde resim moduna küçült",
-  "Keep playing in the mini player after you leave a video page or close its tab. Off: stop playback.": "Video sayfasından ayrıldıktan veya sekmesini kapattıktan sonra mini oynatıcıda oynatmaya devam et. Kapalı: oynatmayı durdur."
+  "Keep playing in the mini player after you leave a video page or close its tab. Off: stop playback.": "Video sayfasından ayrıldıktan veya sekmesini kapattıktan sonra mini oynatıcıda oynatmaya devam et. Kapalı: oynatmayı durdur.",
+  "Video layout": "Video düzeni",
+  "Show videos in a grid or as a list with thumbnails on the left": "Videoları ızgarada veya solda küçük resimlerle liste olarak göster",
+  "Grid": "Izgara",
+  "List": "Liste",
+  "Grid view": "Izgara görünümü",
+  "List view": "Liste görünümü"
 }

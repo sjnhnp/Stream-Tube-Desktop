@@ -78,6 +78,7 @@ import com.streamtube.app.data.model.VideoItem
 import com.streamtube.app.ui.ListState
 import com.streamtube.app.ui.LocalActions
 import com.streamtube.app.ui.LocalContainer
+import com.streamtube.app.ui.LocalSettings
 import com.streamtube.app.ui.Pager
 import com.streamtube.app.ui.components.ChannelRow
 import com.streamtube.app.ui.components.ChipRow
@@ -87,6 +88,8 @@ import com.streamtube.app.ui.components.PlaylistRow
 import com.streamtube.app.ui.components.StateMessage
 import com.streamtube.app.ui.components.VideoCard
 import com.streamtube.app.ui.components.VideoCardSkeleton
+import com.streamtube.app.ui.components.VideoRow
+import com.streamtube.app.ui.components.VideoRowSkeleton
 import com.streamtube.app.ui.theme.StreamTubeTheme
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
@@ -280,6 +283,7 @@ private fun Results(vm: SearchViewModel) {
     val progress by vm.progress.collectAsState()
     val listState = rememberLazyListState()
     listState.OnNearEnd { vm.loadMore() }
+    val isList = LocalSettings.current.videoLayout == "list"
     val items = remember(state.items, cf) { cf?.apply(state.items, allowShorts = true) ?: state.items }
     if (sheet) FiltersSheet(filters, onDismiss = { sheet = false }) { vm.setFilters(it); sheet = false }
     Column(Modifier.fillMaxSize()) {
@@ -288,13 +292,13 @@ private fun Results(vm: SearchViewModel) {
             ChipRow(SearchFilter.entries.map { it.label }, filter.ordinal, { vm.setFilter(SearchFilter.entries[it]) }, contentPadding = PaddingValues(start = 4.dp, end = 12.dp))
         }
         when {
-            state.loading && state.items.isEmpty() -> Column { repeat(4) { VideoCardSkeleton() } }
+            state.loading && state.items.isEmpty() -> Column { repeat(4) { if (isList) VideoRowSkeleton() else VideoCardSkeleton() } }
             state.error != null && state.items.isEmpty() -> ErrorState(state.error!!, onRetry = { vm.retry() })
             state.loaded && items.isEmpty() -> StateMessage(Icons.Outlined.SearchOff, "No results", "Try different keywords or remove filters.")
             else -> LazyColumn(state = listState, contentPadding = PaddingValues(bottom = 16.dp)) {
                 items(items, key = { it.key }) { item ->
                     when (item) {
-                        is VideoItem -> VideoCard(item, Modifier.animateItem(), progress = progress[item.id] ?: 0f, queue = null)
+                        is VideoItem -> if (isList) VideoRow(item, Modifier.animateItem(), progress = progress[item.id] ?: 0f, queue = null) else VideoCard(item, Modifier.animateItem(), progress = progress[item.id] ?: 0f, queue = null)
                         is ChannelItem -> ChannelRow(item)
                         is PlaylistItem -> PlaylistRow(item)
                     }

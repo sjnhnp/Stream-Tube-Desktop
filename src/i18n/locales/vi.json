@@ -972,5 +972,11 @@
   "Full-resolution rendering": "Kết xuất ở độ phân giải đầy đủ",
   "Render video at its native size, up to 4K, instead of downscaling it to the player. Sharper, but uses more CPU and GPU": "Hiển thị video ở kích thước gốc, tối đa 4K, thay vì thu nhỏ cho vừa trình phát. Nét hơn nhưng dùng nhiều CPU và GPU hơn",
   "Minimize to miniplayer / Picture-in-Picture when closing a video": "Thu nhỏ vào trình phát thu nhỏ / hình trong hình khi đóng video",
-  "Keep playing in the mini player after you leave a video page or close its tab. Off: stop playback.": "Tiếp tục phát trong trình phát thu nhỏ sau khi rời trang video hoặc đóng thẻ của nó. Tắt: dừng phát."
+  "Keep playing in the mini player after you leave a video page or close its tab. Off: stop playback.": "Tiếp tục phát trong trình phát thu nhỏ sau khi rời trang video hoặc đóng thẻ của nó. Tắt: dừng phát.",
+  "Video layout": "Bố cục video",
+  "Show videos in a grid or as a list with thumbnails on the left": "Hiển thị video dạng lưới hoặc danh sách với hình thu nhỏ bên trái",
+  "Grid": "Lưới",
+  "List": "Danh sách",
+  "Grid view": "Chế độ lưới",
+  "List view": "Chế độ danh sách"
 }
