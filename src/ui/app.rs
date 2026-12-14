@@ -5112,14 +5112,28 @@ pub fn toggle_maximize(window: &mut Window) {
 
 /// Release notes without their "Download" section (the app installs the update itself).
 fn strip_download_section(notes: &str) -> String {
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     let mut skipping = false;
     for line in notes.lines() {
+        let trimmed = line.trim();
+        if line.starts_with("# ") {
+            continue;
+        }
         if line.starts_with("## ") {
             skipping = line.trim_start_matches('#').trim().eq_ignore_ascii_case("download");
+        } else if trimmed.starts_with("<details") {
+            skipping = false;
+            continue;
+        } else if trimmed.eq_ignore_ascii_case("</details>") {
+            continue;
         }
-        if !skipping {
-            out.push(line);
+        if skipping {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("<summary>").and_then(|s| s.strip_suffix("</summary>")) {
+            out.push(format!("### {}", rest.trim()));
+        } else {
+            out.push(line.to_string());
         }
     }
     out.join("\n").trim().to_string()

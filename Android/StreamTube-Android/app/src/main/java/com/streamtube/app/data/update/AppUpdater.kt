@@ -281,6 +281,30 @@ class AppUpdater(
             return m?.groupValues?.getOrNull(1)
         }
 
+        /** Strips GitHub download tables and HTML <details>/<summary> tags for the in-app dialog. */
+        fun formatNotesForDialog(notes: String): String {
+            val out = mutableListOf<String>()
+            var skipping = false
+            for (raw in notes.replace("\r\n", "\n").lineSequence()) {
+                val trimmed = raw.trim()
+                when {
+                    raw.startsWith("## ") -> {
+                        skipping = raw.trimStart('#').trim().equals("download", ignoreCase = true)
+                        if (!skipping) out.add(raw.trimStart('#').trim())
+                    }
+                    trimmed.startsWith("<details", ignoreCase = true) -> skipping = false
+                    trimmed.equals("</details>", ignoreCase = true) -> Unit
+                    skipping -> Unit
+                    trimmed.startsWith("<summary>", ignoreCase = true) && trimmed.endsWith("</summary>", ignoreCase = true) -> {
+                        out.add(trimmed.substring(9, trimmed.length - 10).trim())
+                    }
+                    raw.startsWith("# ") -> Unit
+                    else -> out.add(raw.replace("**", "").replace("`", ""))
+                }
+            }
+            return out.joinToString("\n").trim()
+        }
+
         internal fun isNewer(remote: String, current: String): Boolean = compareVersions(remote, current) > 0
 
         internal fun compareVersions(a: String, b: String): Int {

@@ -428,10 +428,11 @@ private fun AppUpdateDialog(
             Column {
                 if (release != null) {
                     Text("Stream Tube ${release.version} is available.", style = MaterialTheme.typography.bodyMedium)
-                    if (release.notes.isNotBlank()) {
+                    val cleanNotes = com.streamtube.app.data.update.AppUpdater.formatNotesForDialog(release.notes)
+                    if (cleanNotes.isNotBlank()) {
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            release.notes.take(400),
+                            cleanNotes.take(400),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 8,

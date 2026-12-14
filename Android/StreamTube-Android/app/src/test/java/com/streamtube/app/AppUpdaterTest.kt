@@ -28,4 +28,30 @@ class AppUpdaterTest {
         assertFalse(AppUpdater.isNewer("1.0.0", "1.0.0"))
         assertFalse(AppUpdater.isNewer("1.0.0-alpha", "1.0.0"))
     }
+
+    @Test
+    fun formatsUnifiedReleaseNotesForDialog() {
+        val raw = """
+            # Stream Tube 1.0.11
+
+            ## Download
+
+            - **Windows x64**: **`StreamTube-1.0.11-windows-x64-setup.exe`**
+            - **Android**: **`StreamTube-Android-1.11.apk`**
+
+            <details>
+            <summary>更新内容（自 win-v1.0.10 以来，共 2 条提交，点击展开）</summary>
+
+            - **feat: unified release** (`abc1234`)
+
+            </details>
+        """.trimIndent()
+        val formatted = AppUpdater.formatNotesForDialog(raw)
+        assertFalse(formatted.contains("## Download"))
+        assertFalse(formatted.contains("<details>"))
+        assertFalse(formatted.contains("<summary>"))
+        assertFalse(formatted.contains("windows-x64-setup.exe"))
+        assertTrue(formatted.contains("更新内容（自 win-v1.0.10 以来"))
+        assertTrue(formatted.contains("feat: unified release"))
+    }
 }
