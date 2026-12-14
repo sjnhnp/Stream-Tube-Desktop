@@ -24,6 +24,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import com.streamtube.app.data.LibraryRepository
 import com.streamtube.app.data.YouTubeRepository
+import com.streamtube.app.data.account.WatchReporter
 import com.streamtube.app.data.model.VideoDetails
 import com.streamtube.app.data.model.VideoItem
 import com.streamtube.app.data.prefs.K
@@ -110,6 +111,7 @@ class PlayerManager(
     private val library: LibraryRepository,
     private val settings: SettingsRepository,
     private val sponsorBlock: SponsorBlock,
+    private val reporter: WatchReporter? = null,
 ) {
     val trackSelector = DefaultTrackSelector(context)
     private val lowRam = com.streamtube.app.util.DeviceProfile.isLowRam(context)
@@ -175,6 +177,14 @@ class PlayerManager(
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 _state.update { it.copy(isPlaying = isPlaying) }
                 if (isPlaying) startTicker() else savePosition()
+                // A pause by the user (not buffering or the end) goes to the account's history at once.
+                if (!isPlaying && player.playbackState == Player.STATE_READY && !player.playWhenReady) {
+                    reporter?.progress(seconds(player.currentPosition), playing = false)
+                }
+            }
+
+            override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+                if (reason == Player.DISCONTINUITY_REASON_SEEK) reporter?.seeked(seconds(newPosition.positionMs))
             }
 
             override fun onPlaybackStateChanged(playbackState: Int) {
@@ -185,7 +195,10 @@ class PlayerManager(
                     retriedAfterError = false
                     if (!recordedHistory) {
                         recordedHistory = true
-                        _state.value.details?.let { d -> scope.launch { library.recordWatch(d.toVideoItem()) } }
+                        _state.value.details?.let { d ->
+                            scope.launch { library.recordWatch(d.toVideoItem()) }
+                            reporter?.begin(d.id, seconds(player.currentPosition), d.durationSec.toDouble())
+                        }
                     }
                     scheduleUpNextPrefetch()
                 }
@@ -336,6 +349,7 @@ class PlayerManager(
     /** Plays a downloaded file. Details (comments, related) still load from YouTube when online. */
     fun playOffline(video: VideoItem, uri: android.net.Uri) {
         savePosition()
+        finishReport()
         loadJob?.cancel()
         segmentsJob?.cancel(); segmentsJob = null
         prefetchJob?.cancel(); prefetchJob = null
@@ -385,6 +399,8 @@ class PlayerManager(
     private fun load(video: VideoItem, startMs: Long?) {
         cancelAutoplay()
         savePosition()
+        // A retry of the same video goes on with the same report.
+        if (video.id != _state.value.current?.id) finishReport()
         loadJob?.cancel()
         segmentsJob?.cancel(); segmentsJob = null
         prefetchJob?.cancel(); prefetchJob = null
@@ -579,6 +595,7 @@ class PlayerManager(
 
     private fun onEnded() {
         savePosition(finished = true)
+        finishReport()
         val s = _state.value
         if (s.sleepAtEnd) { _state.update { it.copy(sleepAtEnd = false) }; return }
         if (s.loop) return
@@ -642,6 +659,7 @@ class PlayerManager(
         cancelAutoplay()
         restoreVideoIfSuspended()
         savePosition()
+        finishReport()
         loadJob?.cancel()
         segmentsJob?.cancel(); segmentsJob = null
         prefetchJob?.cancel(); prefetchJob = null
@@ -879,6 +897,7 @@ class PlayerManager(
                 val st = _state.value
                 if (player.isPlaying) {
                     checkSegments(player.currentPosition)
+                    reporter?.progress(seconds(player.currentPosition), playing = true)
                     if (System.currentTimeMillis() - lastSavedAt > 15_000) savePosition()
                 }
                 if (st.sleepAt in 1..System.currentTimeMillis()) {
@@ -895,6 +914,13 @@ class PlayerManager(
     fun updateProgress() {
         val dur = player.duration.takeIf { it != C.TIME_UNSET && it > 0 } ?: ((_state.value.details?.durationSec ?: 0) * 1000)
         _progress.value = Progress(player.currentPosition.coerceAtLeast(0), dur, player.bufferedPosition)
+    }
+
+    private fun seconds(ms: Long) = ms.coerceAtLeast(0) / 1000.0
+
+    /** The last report to the account's history for the video being left. */
+    private fun finishReport() {
+        if (_state.value.current != null) reporter?.finish(seconds(player.currentPosition))
     }
 
     private fun savePosition(finished: Boolean = false) {

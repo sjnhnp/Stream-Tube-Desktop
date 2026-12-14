@@ -1,6 +1,6 @@
 use crate::api::types::*;
 use crate::i18n::{t, tf};
-use crate::store;
+use crate::store::{self, SubscriptionFilter as Kind};
 use crate::ui::app::{MenuItem, Route, confirm, navigate, open_menu, prompt_text};
 use crate::ui::cards::*;
 use crate::ui::widgets::*;
@@ -8,13 +8,6 @@ use crate::ui::*;
 use gpui_kit::component::input::{Input, InputState};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[derive(Clone, Copy, PartialEq)]
-enum Kind {
-    All,
-    Videos,
-    Shorts,
-    Live,
-}
 
 #[derive(Clone, Default)]
 struct FeedSnapshot {
@@ -38,7 +31,6 @@ pub struct FeedPage {
     feed: FeedSnapshot,
     account_feed: Option<AccountFeed>,
     profile: Option<i64>,
-    kind: Kind,
     refreshing: bool,
     progress: Arc<(AtomicUsize, AtomicUsize)>,
     scroll: ListState,
@@ -54,7 +46,6 @@ impl FeedPage {
             feed: FeedSnapshot::default(),
             account_feed: None,
             profile: None,
-            kind: Kind::All,
             refreshing: false,
             progress: Arc::new((AtomicUsize::new(0), AtomicUsize::new(0))),
             scroll: ListState::new(0, ListAlignment::Top, px(200.)),
@@ -280,9 +271,10 @@ impl Render for FeedPage {
         let p = pal(cx);
         let s = store::settings_snapshot();
         let width = content_width(cx);
-        let min_width = if self.kind == Kind::Shorts { 200.0 } else { 300.0 };
+        let kind = if s.hide_shorts && s.subscription_filter == Kind::Shorts { Kind::All } else { s.subscription_filter };
+        let min_width = if kind == Kind::Shorts { 200.0 } else { 300.0 };
         let (columns, card_w) = grid_columns(width, min_width, window.rem_size());
-        let list_mode = s.feed_layout == "list" && self.kind != Kind::Shorts;
+        let list_mode = s.feed_layout == "list" && kind != Kind::Shorts;
         let thumb_w = list_thumb_width(width);
         let effective_columns = if list_mode { 1 } else { columns };
         let effective_width = if list_mode { thumb_w } else { card_w };
@@ -318,8 +310,8 @@ impl Render for FeedPage {
             if k == Kind::Shorts && s.hide_shorts {
                 continue;
             }
-            bar = bar.child(chip(SharedString::from(format!("k-{l}")), t(l), self.kind == k, cx).on_click(cx.listener(move |t, _, _, cx| {
-                t.kind = k;
+            bar = bar.child(chip(SharedString::from(format!("k-{l}")), t(l), kind == k, cx).on_click(cx.listener(move |_, _, _, cx| {
+                store::update_settings(|s| s.subscription_filter = k);
                 cx.notify();
             })));
         }
@@ -361,7 +353,6 @@ impl Render for FeedPage {
                     .child(pill("refresh", Some("refresh-cw"), "Refresh", cx).on_click(cx.listener(|t, _, _, cx| t.refresh(cx))))
                     .child(pill("manage", Some("users"), "Manage", cx).on_click(|_, window, cx| navigate(Route::Channels, window, cx))),
             );
-        let kind = self.kind;
         let videos = self.feed.videos.clone();
         let filtered = videos.iter().enumerate()
             .filter(|(_, v)| !store::is_filtered(v, &s))
@@ -489,7 +480,6 @@ mod feed_selection_tests {
             feed: feed("filtered"),
             account_feed: None,
             profile: Some(1),
-            kind: Kind::All,
             refreshing: false,
             progress: Arc::new((AtomicUsize::new(0), AtomicUsize::new(0))),
             scroll: ListState::new(0, ListAlignment::Top, px(200.)),

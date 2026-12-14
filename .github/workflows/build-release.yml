@@ -946,7 +946,7 @@ jobs:
         working-directory: Android/StreamTube-Android
         run: |
           chmod +x gradlew
-          test_cmd=(./gradlew testDebugUnitTest --tests "com.streamtube.app.AppUpdaterTest" --tests "com.streamtube.app.LibraryDbTest" --tests "com.streamtube.app.LogicTest" --tests "com.streamtube.app.NewFeaturesTest" --tests "com.streamtube.app.AccountSyncTest" --tests "com.streamtube.app.LiveChatTest" --tests "com.streamtube.app.EndScreenTest" --tests "com.streamtube.app.LocaleParseTest" --tests "com.streamtube.app.RotationExitTest" --tests "com.streamtube.app.PlaybackLifecycleTest" --no-daemon --console=plain)
+          test_cmd=(./gradlew testDebugUnitTest --tests "com.streamtube.app.AppUpdaterTest" --tests "com.streamtube.app.LibraryDbTest" --tests "com.streamtube.app.LogicTest" --tests "com.streamtube.app.NewFeaturesTest" --tests "com.streamtube.app.AccountSyncTest" --tests "com.streamtube.app.LiveChatTest" --tests "com.streamtube.app.EndScreenTest" --tests "com.streamtube.app.LocaleParseTest" --tests "com.streamtube.app.RotationExitTest" --tests "com.streamtube.app.PlaybackLifecycleTest" --tests "com.streamtube.app.WatchReporterTest" --no-daemon --console=plain)
           log_file="${RUNNER_TEMP}/android-unit-tests.log"
           for attempt in 1 2 3; do
             set +e

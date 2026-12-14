@@ -37,7 +37,8 @@ class AppContainer(val context: Context) {
     val sponsorBlock = SponsorBlock()
     val dislikes = ReturnYouTubeDislike()
     val deArrow = DeArrow()
-    private val playerLazy = lazy { PlayerManager(context, scope, youtube, library, settings, sponsorBlock) }
+    val watchReporter = com.streamtube.app.data.account.WatchReporter(account, settings, scope)
+    private val playerLazy = lazy { PlayerManager(context, scope, youtube, library, settings, sponsorBlock, watchReporter) }
     val player: PlayerManager get() = playerLazy.value
     fun isPlayerInitialized(): Boolean = playerLazy.isInitialized()
 

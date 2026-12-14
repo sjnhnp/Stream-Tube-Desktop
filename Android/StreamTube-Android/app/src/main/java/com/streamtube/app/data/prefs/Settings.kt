@@ -90,6 +90,8 @@ data class AppSettings(
     val blockedKeywords: Set<String> = emptySet(),
     /** Videos the user disliked (kept on the device; sent to YouTube too when signed in). */
     val dislikedVideos: Set<String> = emptySet(),
+    /** Videos marked "Not interested": kept out of every feed. */
+    val notInterested: Set<String> = emptySet(),
     // Player
     val qualityWifi: Int = 0,
     val qualityMobile: Int = 480,
@@ -196,6 +198,7 @@ object K {
     val hideChapters = booleanPreferencesKey("hide_chapters")
     val blockedKeywords = stringSetPreferencesKey("blocked_keywords")
     val dislikedVideos = stringSetPreferencesKey("disliked_videos")
+    val notInterested = stringSetPreferencesKey("not_interested")
     val qualityWifi = intPreferencesKey("quality_wifi")
     val qualityMobile = intPreferencesKey("quality_mobile")
     val rememberQuality = booleanPreferencesKey("remember_quality")
@@ -303,6 +306,7 @@ fun Preferences.toSettings(lowRam: Boolean = false, fixedOrientation: Boolean = 
         hideChapters = this[K.hideChapters] ?: d.hideChapters,
         blockedKeywords = this[K.blockedKeywords] ?: d.blockedKeywords,
         dislikedVideos = this[K.dislikedVideos] ?: d.dislikedVideos,
+        notInterested = this[K.notInterested] ?: d.notInterested,
         qualityWifi = this[K.qualityWifi] ?: if (lowRam) 720 else d.qualityWifi,
         qualityMobile = this[K.qualityMobile] ?: d.qualityMobile,
         rememberQuality = this[K.rememberQuality] ?: d.rememberQuality,

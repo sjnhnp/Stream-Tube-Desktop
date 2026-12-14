@@ -137,6 +137,10 @@ fun PlayerControls(
     onSwipeUp: () -> Unit = {},
     /** Fullscreen: swiping down closes More videos, else leaves fullscreen (when that setting is on). */
     onSwipeDown: () -> Unit = {},
+    /** Fullscreen: a vertical swipe in progress, as a share of the height (down > 0). */
+    onSwipeDrag: (Float) -> Unit = {},
+    /** Fullscreen: the swipe ended, whatever it did. */
+    onSwipeRelease: () -> Unit = {},
     /** Fullscreen: tapping the title opens the description beside the video, as on YouTube. */
     onTitleClick: () -> Unit = {},
 ) {
@@ -186,6 +190,8 @@ fun PlayerControls(
     val tapScope = rememberCoroutineScope()
     val latestSwipeUp by rememberUpdatedState(onSwipeUp)
     val latestSwipeDown by rememberUpdatedState(onSwipeDown)
+    val latestSwipeDrag by rememberUpdatedState(onSwipeDrag)
+    val latestSwipeRelease by rememberUpdatedState(onSwipeRelease)
 
     BoxWithConstraints(modifier.fillMaxSize()) {
         // Gesture layer.
@@ -289,10 +295,11 @@ fun PlayerControls(
                                 if (mode == 3) {
                                     if (value < -0.06f) latestSwipeUp()
                                     else if (value > 0.10f) latestSwipeDown()
+                                    latestSwipeRelease()
                                 }
                                 swipe = null; mode = 0
                             },
-                            onDragCancel = { swipe = null; mode = 0 },
+                            onDragCancel = { if (mode == 3) latestSwipeRelease(); swipe = null; mode = 0 },
                             onVerticalDrag = { change, dy ->
                                 change.consume()
                                 val h = size.height.toFloat().coerceAtLeast(1f)
@@ -308,7 +315,7 @@ fun PlayerControls(
                                         audio.setStreamVolume(AudioManager.STREAM_MUSIC, (value * maxVol).roundToInt(), 0)
                                         swipe = Icons.AutoMirrored.Filled.VolumeUp to value
                                     }
-                                    3 -> value = (change.position.y - startY) / h
+                                    3 -> { value += dy / h; latestSwipeDrag(value) }
                                 }
                             },
                         )
