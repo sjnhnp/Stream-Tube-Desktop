@@ -147,12 +147,15 @@ class AppUpdater(
         val req = Request.Builder()
             .url("https://api.github.com/repos/$REPO/releases?per_page=30")
             .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", Http.BROWSER_UA)
+            .header("User-Agent", "StreamTube-Android/${BuildConfig.VERSION_NAME}")
             .build()
-        val body = Http.client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) error("GitHub returned HTTP ${resp.code}")
-            resp.body.string()
+        val (code, body) = Http.client.newCall(req).execute().use { resp ->
+            resp.code to resp.body.string()
         }
+        if (code == 403 || code == 429) {
+            return@runCatching fetchLatestAndroidReleaseFromWeb()
+        }
+        if (code !in 200..299) error("GitHub returned HTTP $code")
         val releases = json.parseToJsonElement(body).jsonArray
         var best: AppRelease? = null
         for (item in releases) {
@@ -169,6 +172,60 @@ class AppUpdater(
             }
         }
         best
+    }
+
+    /**
+     * Fallback when unauthenticated `api.github.com` hits the shared-IP 60 req/hr rate limit (HTTP 403/429).
+     * Uses `github.com` web endpoints (`releases.atom` + `releases/expanded_assets/<tag>` + `SHA256SUMS.txt`),
+     * which are not subject to the REST API rate limit while preserving full SHA-256 verification.
+     */
+    private fun fetchLatestAndroidReleaseFromWeb(): AppRelease? {
+        val ua = "StreamTube-Android/${BuildConfig.VERSION_NAME}"
+        val atomText = Http.client.newCall(
+            Request.Builder().url("https://github.com/$REPO/releases.atom").header("User-Agent", ua).build()
+        ).execute().use { resp ->
+            if (resp.isSuccessful) resp.body.string() else ""
+        }
+        val tags = parseAtomTags(atomText).toMutableList()
+        if (tags.isEmpty()) {
+            val latestTag = Http.client.newCall(
+                Request.Builder().url("https://github.com/$REPO/releases/latest").header("User-Agent", ua).build()
+            ).execute().use { resp ->
+                if (!resp.isSuccessful) error("GitHub returned HTTP ${resp.code}")
+                resp.request.url.pathSegments.lastOrNull()?.takeIf { it.isNotBlank() && it != "latest" }
+            }
+            if (latestTag != null) tags.add(latestTag)
+        }
+
+        for (tag in tags.take(5)) {
+            val eaHtml = Http.client.newCall(
+                Request.Builder().url("https://github.com/$REPO/releases/expanded_assets/$tag").header("User-Agent", ua).build()
+            ).execute().use { resp ->
+                if (resp.isSuccessful) resp.body.string() else ""
+            }
+            if (eaHtml.isBlank()) continue
+            val assetNames = parseExpandedAssetNames(eaHtml, REPO, tag)
+            val apkName = assetNames.firstOrNull { name ->
+                name.endsWith(".apk", ignoreCase = true) && !name.contains('/') && !name.contains('\\') && !name.startsWith('.')
+            } ?: continue
+            val version = extractApkVersion(apkName) ?: tag.trim().removePrefix("android-").trimStart('v', 'V')
+            if (!isNewer(version, BuildConfig.VERSION_NAME)) return null
+            val baseDownload = "https://github.com/$REPO/releases/download/$tag"
+            val sha256 = if ("SHA256SUMS.txt" in assetNames) {
+                fetchSha256FromSumsUrl("$baseDownload/SHA256SUMS.txt", apkName)
+            } else null
+            return AppRelease(
+                tag = tag,
+                version = version,
+                name = "Stream Tube $version",
+                notes = "",
+                apkName = apkName,
+                apkUrl = "$baseDownload/$apkName",
+                apkSize = 0L,
+                sha256 = sha256,
+            )
+        }
+        return null
     }
 
     private fun pickApkAsset(tag: String, releaseObj: JsonObject, assets: JsonArray): AppRelease? {
@@ -209,19 +266,14 @@ class AppUpdater(
             val u = o["browser_download_url"]?.jsonPrimitive?.content
             if (n == "SHA256SUMS.txt" && u != null && ALLOWED_REPOS.any { u.startsWith("https://github.com/$it/releases/download/") }) u else null
         } ?: return null
-        return runCatching {
-            val req = Request.Builder().url(sumsUrl).header("User-Agent", Http.BROWSER_UA).build()
-            val text = Http.client.newCall(req).execute().use { r -> if (r.isSuccessful) r.body.string() else "" }
-            text.lineSequence()
-                .map { it.trim() }
-                .firstNotNullOfOrNull { line ->
-                    val parts = line.split(Regex("\\s+"), limit = 2)
-                    if (parts.size == 2 && parts[1].trimStart('*') == targetName) {
-                        parts[0].lowercase().takeIf { it.length == 64 }
-                    } else null
-                }
-        }.getOrNull()
+        return fetchSha256FromSumsUrl(sumsUrl, targetName)
     }
+
+    private fun fetchSha256FromSumsUrl(sumsUrl: String, targetName: String): String? = runCatching {
+        val req = Request.Builder().url(sumsUrl).header("User-Agent", "StreamTube-Android/${BuildConfig.VERSION_NAME}").build()
+        val text = Http.client.newCall(req).execute().use { r -> if (r.isSuccessful) r.body.string() else "" }
+        parseSha256FromSums(text, targetName)
+    }.getOrNull()
 
     private fun downloadVerifiedApk(release: AppRelease): Result<File> = runCatching {
         val dir = File(context.filesDir, "updates").apply {
@@ -280,6 +332,39 @@ class AppUpdater(
             val m = Regex("""(\d+\.\d+(?:\.\d+)*(?:-[A-Za-z0-9.]+)?)""").find(stem)
             return m?.groupValues?.getOrNull(1)
         }
+
+        internal fun parseAtomTags(xml: String): List<String> =
+            Regex("""releases/tag/([^"<\s]+)""")
+                .findAll(xml)
+                .map { it.groupValues[1].trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .toList()
+
+        internal fun parseExpandedAssetNames(html: String, repo: String, tag: String): List<String> {
+            val prefix = "/$repo/releases/download/$tag/"
+            return Regex("""href="([^"]+)"""")
+                .findAll(html)
+                .mapNotNull { match ->
+                    val href = match.groupValues[1]
+                    if (!href.startsWith(prefix)) return@mapNotNull null
+                    val rawName = href.removePrefix(prefix).substringBefore('?').substringBefore('#')
+                    val name = runCatching { java.net.URLDecoder.decode(rawName, "UTF-8") }.getOrDefault(rawName)
+                    if (name.isNotBlank() && !name.contains('/') && !name.contains('\\') && !name.startsWith('.')) name else null
+                }
+                .distinct()
+                .toList()
+        }
+
+        internal fun parseSha256FromSums(text: String, targetName: String): String? =
+            text.lineSequence()
+                .map { it.trim() }
+                .firstNotNullOfOrNull { line ->
+                    val parts = line.split(Regex("\\s+"), limit = 2)
+                    if (parts.size == 2 && parts[1].trimStart('*') == targetName) {
+                        parts[0].lowercase().takeIf { it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+                    } else null
+                }
 
         /** Strips GitHub download tables and HTML <details>/<summary> tags for the in-app dialog. */
         fun formatNotesForDialog(notes: String): String {

@@ -183,11 +183,121 @@ fn select_release(list: &[Value], current: &str) -> Option<Release> {
     })
 }
 
+/// Extracts unique release tag names from GitHub's `releases.atom` feed.
+fn parse_atom_tags(xml: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    let needle = "releases/tag/";
+    let mut rest = xml;
+    while let Some(idx) = rest.find(needle) {
+        let after = &rest[idx + needle.len()..];
+        let end = after.find(|c: char| c == '"' || c == '<' || c == '\'' || c.is_whitespace()).unwrap_or(after.len());
+        let tag = after[..end].trim();
+        if !tag.is_empty() && !tags.iter().any(|t| t == tag) {
+            tags.push(tag.to_string());
+        }
+        rest = &after[end..];
+    }
+    tags
+}
+
+/// Extracts safe asset filenames for `repo`/`tag` from GitHub's `expanded_assets/<tag>` HTML fragment.
+fn parse_expanded_assets(html: &str, repo: &str, tag: &str) -> Vec<String> {
+    let prefix = format!("/{repo}/releases/download/{tag}/");
+    let mut names = Vec::new();
+    let mut rest = html;
+    while let Some(idx) = rest.find("href=\"") {
+        let after = &rest[idx + 6..];
+        let Some(end) = after.find('"') else { break };
+        let href = &after[..end];
+        if let Some(raw) = href.strip_prefix(&prefix) {
+            let raw = raw.split(['?', '#']).next().unwrap_or("");
+            let name = http::urldecode(raw);
+            let safe = !name.is_empty() && !name.contains(['/', '\\', ':']) && !name.starts_with('.');
+            if safe && !names.iter().any(|n| n == &name) {
+                names.push(name);
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    names
+}
+
+/// Parses a `SHA256SUMS.txt` file for the lowercase 64-hex digest matching `target_name`.
+fn parse_sha256_from_sums(text: &str, target_name: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let Some(hash) = parts.next() else { continue };
+        let Some(file) = parts.next() else { continue };
+        let hash = hash.trim();
+        let file = file.trim().trim_start_matches('*');
+        if file == target_name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Fallback when unauthenticated `api.github.com` hits the shared-IP 60 req/hr rate limit (HTTP 403/429).
+/// Uses `github.com` web endpoints (`releases.atom` + `expanded_assets/<tag>` + `SHA256SUMS.txt`).
+fn check_from_web(current: &str) -> Result<Option<Release>> {
+    let atom = http::get_text(&format!("https://github.com/{REPO}/releases.atom"))?;
+    let mut candidates: Vec<String> = parse_atom_tags(&atom)
+        .into_iter()
+        .filter(|tag| !tag.to_ascii_lowercase().starts_with("android-") && is_newer(tag, current))
+        .collect();
+    candidates.sort_by(|a, b| parse_version(b).cmp(&parse_version(a)));
+    for tag in candidates.into_iter().take(5) {
+        let html = match http::get_text(&format!("https://github.com/{REPO}/releases/expanded_assets/{tag}")) {
+            Ok(h) => h,
+            Err(_) => continue,
+        };
+        let names = parse_expanded_assets(&html, REPO, &tag);
+        let Some(name) = names
+            .iter()
+            .find(|n| want_asset_for(n, std::env::consts::OS, cfg!(target_arch = "aarch64")))
+            .cloned()
+        else {
+            continue;
+        };
+        let base_dl = format!("https://github.com/{REPO}/releases/download/{tag}");
+        let sha256 = if names.iter().any(|n| n == "SHA256SUMS.txt") {
+            http::get_text(&format!("{base_dl}/SHA256SUMS.txt"))
+                .ok()
+                .and_then(|txt| parse_sha256_from_sums(&txt, &name))
+        } else {
+            None
+        };
+        let release_name = format!("Stream Tube {}", strip_tag_prefix(&tag));
+        return Ok(Some(Release {
+            name: release_name,
+            page: format!("https://github.com/{REPO}/releases/tag/{tag}"),
+            tag,
+            notes: String::new(),
+            prerelease: false,
+            asset: Some(Asset {
+                url: format!("{base_dl}/{name}"),
+                name,
+                size: 0,
+                sha256,
+            }),
+        }));
+    }
+    Ok(None)
+}
+
 /// The newest published release, if it is newer than this build.
 pub fn check() -> Result<Option<Release>> {
-    let v = http::get_json(&format!("https://api.github.com/repos/{REPO}/releases?per_page=30"))?;
-    let list = v.as_array().ok_or_else(|| anyhow!("unexpected reply from GitHub"))?;
-    Ok(select_release(list, current_version()))
+    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=30");
+    match http::get_json_status(&url) {
+        Ok((200..=299, v)) => {
+            let list = v.as_array().ok_or_else(|| anyhow!("unexpected reply from GitHub"))?;
+            Ok(select_release(list, current_version()))
+        }
+        Ok((403 | 429, _)) => check_from_web(current_version()),
+        Ok((status, _)) => anyhow::bail!("GitHub returned HTTP {status}"),
+        Err(e) => check_from_web(current_version()).or(Err(e)),
+    }
 }
 
 fn set_status(st: Status, cx: &mut App) {
@@ -495,5 +605,22 @@ mod tests {
         assert!(pick_asset(&[asset(&good, &format!("https://github.com/Avaneesh-Inamdar/Stream-Tube-Desktop/releases/download/v1.0.0/{good}"))]).is_none());
         assert!(pick_asset(&[asset(&good, &format!("https://github.com/StreamTubeProject/Stream-Tube-Desktop/releases/download/v1.0.0/{good}"))]).is_none());
         assert!(pick_asset(&[asset(&good, &format!("https://github.com/{}-fork/releases/download/v1.0.0/{good}", super::REPO))]).is_none());
+    }
+
+    #[test]
+    fn parses_github_web_fallback_atom_assets_and_sums() {
+        let atom = r#"<feed><entry><link href="https://github.com/sjnhnp/Stream-Tube-Desktop/releases/tag/v1.0.11"/></entry><entry><link href="https://github.com/sjnhnp/Stream-Tube-Desktop/releases/tag/win-v1.0.10"/></entry></feed>"#;
+        assert_eq!(super::parse_atom_tags(atom), vec!["v1.0.11".to_string(), "win-v1.0.10".to_string()]);
+
+        let html = r#"<a href="/sjnhnp/Stream-Tube-Desktop/releases/download/v1.0.11/SHA256SUMS.txt">s</a><a href="/sjnhnp/Stream-Tube-Desktop/releases/download/v1.0.11/StreamTube-1.0.11-windows-x64-setup.exe">w</a><a href="/other/repo/releases/download/v1.0.11/bad.exe">b</a>"#;
+        assert_eq!(
+            super::parse_expanded_assets(html, "sjnhnp/Stream-Tube-Desktop", "v1.0.11"),
+            vec!["SHA256SUMS.txt".to_string(), "StreamTube-1.0.11-windows-x64-setup.exe".to_string()]
+        );
+
+        let hash = "a".repeat(64);
+        let sums = format!("{hash}  StreamTube-1.0.11-windows-x64-setup.exe\n");
+        assert_eq!(super::parse_sha256_from_sums(&sums, "StreamTube-1.0.11-windows-x64-setup.exe").as_deref(), Some(hash.as_str()));
+        assert!(super::parse_sha256_from_sums(&sums, "missing.exe").is_none());
     }
 }

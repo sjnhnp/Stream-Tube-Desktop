@@ -54,4 +54,31 @@ class AppUpdaterTest {
         assertTrue(formatted.contains("更新内容（自 win-v1.0.10 以来"))
         assertTrue(formatted.contains("feat: unified release"))
     }
+
+    @Test
+    fun parsesGitHubWebFallbackAtomAssetsAndChecksums() {
+        val atom = """
+            <feed><entry><link href="https://github.com/sjnhnp/Stream-Tube-Desktop/releases/tag/v1.0.11"/></entry>
+            <entry><link href="https://github.com/sjnhnp/Stream-Tube-Desktop/releases/tag/win-v1.0.10"/></entry>
+            <entry><link href="https://github.com/sjnhnp/Stream-Tube-Desktop/releases/tag/v1.0.11"/></entry></feed>
+        """.trimIndent()
+        assertEquals(listOf("v1.0.11", "win-v1.0.10"), AppUpdater.parseAtomTags(atom))
+
+        val html = """
+            <a href="/sjnhnp/Stream-Tube-Desktop/releases/download/v1.0.11/SHA256SUMS.txt">SHA256SUMS.txt</a>
+            <a href="/sjnhnp/Stream-Tube-Desktop/releases/download/v1.0.11/StreamTube-1.0.11-windows-x64-setup.exe">win</a>
+            <a href="/sjnhnp/Stream-Tube-Desktop/releases/download/v1.0.11/StreamTube-Android-1.11.apk">apk</a>
+            <a href="/other/repo/releases/download/v1.0.11/evil.apk">evil</a>
+        """.trimIndent()
+        assertEquals(
+            listOf("SHA256SUMS.txt", "StreamTube-1.0.11-windows-x64-setup.exe", "StreamTube-Android-1.11.apk"),
+            AppUpdater.parseExpandedAssetNames(html, "sjnhnp/Stream-Tube-Desktop", "v1.0.11"),
+        )
+
+        val hash = "a".repeat(64)
+        val sums = "$hash  StreamTube-Android-1.11.apk\n${"b".repeat(64)} *StreamTube-1.0.11-windows-x64-setup.exe\n"
+        assertEquals(hash, AppUpdater.parseSha256FromSums(sums, "StreamTube-Android-1.11.apk"))
+        assertEquals("b".repeat(64), AppUpdater.parseSha256FromSums(sums, "StreamTube-1.0.11-windows-x64-setup.exe"))
+        assertEquals(null, AppUpdater.parseSha256FromSums(sums, "missing.apk"))
+    }
 }
