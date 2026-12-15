@@ -3,6 +3,7 @@ package com.streamtube.app
 import androidx.compose.ui.unit.dp
 import com.streamtube.app.player.PlaybackService
 import com.streamtube.app.player.PlayerManager
+import com.streamtube.app.player.SafeMediaBitmapLoader
 import com.streamtube.app.ui.screens.watch.computeExpandedVideoHeight
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -153,5 +154,27 @@ class PlaybackLifecycleTest {
         // Zero / negative transient bounds never throw.
         assertEquals(0f, computeExpandedVideoHeight(0.dp, 0.dp, 16f / 9f, fullscreen = false, wide = false).value, 0.001f)
         assertEquals(0f, computeExpandedVideoHeight((-10).dp, 200.dp, 0f, fullscreen = false, wide = false).value, 0.001f)
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    @Test fun mediaBitmapLimitStaysStrictlyBelowFrameworkThreshold() {
+        // Evolution X / AOSP 320px threshold -> 319px so MediaMetadata.Builder.scaleBitmap() never triggers.
+        assertEquals(319, SafeMediaBitmapLoader.clampMaxMediaBitmapPx(320, lowRam = false))
+        assertEquals(256, SafeMediaBitmapLoader.clampMaxMediaBitmapPx(320, lowRam = true))
+        // High-DPI 320dp (~840px) threshold -> capped to 512px (256px on low-RAM car devices).
+        assertEquals(512, SafeMediaBitmapLoader.clampMaxMediaBitmapPx(840, lowRam = false))
+        assertEquals(256, SafeMediaBitmapLoader.clampMaxMediaBitmapPx(840, lowRam = true))
+        // Small or invalid threshold clamps safely.
+        assertEquals(255, SafeMediaBitmapLoader.clampMaxMediaBitmapPx(256, lowRam = false))
+        assertEquals(128, SafeMediaBitmapLoader.clampMaxMediaBitmapPx(64, lowRam = false))
+        assertEquals(319, SafeMediaBitmapLoader.clampMaxMediaBitmapPx(0, lowRam = false))
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    @Test fun mediaBitmapScalingPreservesAspectAndEnforcesBounds() {
+        assertEquals(319 to 179, SafeMediaBitmapLoader.scaledDimensions(1280, 720, 319))
+        assertEquals(512 to 288, SafeMediaBitmapLoader.scaledDimensions(1280, 720, 512))
+        assertEquals(179 to 319, SafeMediaBitmapLoader.scaledDimensions(720, 1280, 319))
+        assertEquals(300 to 200, SafeMediaBitmapLoader.scaledDimensions(300, 200, 319))
     }
 }
