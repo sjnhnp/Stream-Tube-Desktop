@@ -37,4 +37,28 @@ class WatchReporterTest {
         val last = Tracking.watchtimeFields(Tracking.Report(cmt = 40.0, st = 30.0, playing = false, rt = 50.0, last = true)).toMap()
         assertEquals("1", last["final"]); assertEquals("paused", last["state"])
     }
+
+    @Test fun extractsWebClientVersionAndSts() {
+        val html = """{"INNERTUBE_CONTEXT_CLIENT_NAME":1,"INNERTUBE_CLIENT_VERSION":"2.20261201.05.00","hl":"en"}"""
+        assertEquals("2.20261201.05.00", Tracking.extractWebClientVersion(html))
+        assertEquals(null, Tracking.extractWebClientVersion("""{"INNERTUBE_CLIENT_VERSION":"bad/ver"}"""))
+
+        assertEquals(20425L, Tracking.extractSts("""var a={signatureTimestamp:20425,foo:1};"""))
+        assertEquals(19876L, Tracking.extractSts("""sts:19876,"""))
+        assertEquals(null, Tracking.extractSts("""no timestamp here"""))
+    }
+
+    @Test fun webAndTvClientParamsMatchDesktop() {
+        val web = Tracking.clientParams(Tracking.Mode.WEB, "2.20261201.05.00").toMap()
+        assertEquals("WEB", web["c"])
+        assertEquals("2.20261201.05.00", web["cver"])
+        assertEquals("DESKTOP", web["cplatform"])
+        assertEquals("Chrome", web["cbr"])
+
+        val tv = Tracking.clientParams(Tracking.Mode.TV, Tracking.TV5_VERSION).toMap()
+        assertEquals("TVHTML5", tv["c"])
+        assertEquals(Tracking.TV5_VERSION, tv["cver"])
+        assertEquals("TV", tv["cplatform"])
+        assertEquals("Tizen", tv["cos"])
+    }
 }
