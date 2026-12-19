@@ -74,8 +74,20 @@ enum class Kiosk(val label: String, val id: String) {
  * Everything the app reads from YouTube goes through here. NewPipeExtractor does the
  * parsing; this class maps its objects to the app's immutable models.
  */
-class YouTubeRepository {
+class YouTubeRepository(
+    private val account: com.streamtube.app.data.account.AccountRepository? = null,
+) {
     private val yt get() = ServiceList.YouTube
+    /**
+     * Once anonymous NewPipeExtractor hits a proxy/datacenter bot check while signed in,
+     * prefer authenticated TV/Web stream extraction for 10 minutes so subsequent videos
+     * start immediately without waiting for an anonymous bot-check failure first.
+     */
+    @Volatile private var preferAuthUntilMs: Long = 0L
+
+    fun resetAuthPreference() {
+        preferAuthUntilMs = 0L
+    }
     private val detailsCache = object : LinkedHashMap<String, Pair<Long, VideoDetails>>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, VideoDetails>>?) = size > 40
     }
@@ -142,15 +154,49 @@ class YouTubeRepository {
 
     private fun startVideoLoad(id: String): Deferred<VideoDetails> {
         val deferred = videoScope.async(start = CoroutineStart.LAZY) {
-            val info = StreamInfo.getInfo(yt, "https://www.youtube.com/watch?v=$id")
+            val details = fetchVideoDetails(id)
             currentCoroutineContext().ensureActive()
-            mapDetails(id, info).also { d ->
+            details.also { d ->
                 synchronized(detailsCache) { detailsCache[id] = System.currentTimeMillis() to d }
                 d.channelAvatar?.let { channelAvatarCache[d.channelUrl] = it }
             }
         }
         deferred.invokeOnCompletion { videoLoads.remove(id, deferred) }
         return deferred
+    }
+
+    private suspend fun fetchVideoDetails(id: String): VideoDetails {
+        val acc = account
+        if (acc != null && acc.signedIn && System.currentTimeMillis() < preferAuthUntilMs) {
+            try {
+                return com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.extract(id, acc)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Fall through to standard NewPipeExtractor if authenticated extraction failed transiently.
+            }
+        }
+        return try {
+            val info = StreamInfo.getInfo(yt, "https://www.youtube.com/watch?v=$id")
+            mapDetails(id, info)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (acc == null || !acc.signedIn || !com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.shouldFallback(e)) {
+                throw e
+            }
+            try {
+                com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.extract(id, acc).also {
+                    if (com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.isBotCheckError(e)) {
+                        preferAuthUntilMs = System.currentTimeMillis() + 10 * 60_000L
+                    }
+                }
+            } catch (ae: kotlinx.coroutines.CancellationException) {
+                throw ae
+            } catch (_: Exception) {
+                throw e
+            }
+        }
     }
 
     suspend fun comments(videoId: String): PagedResult<Comment> = io {

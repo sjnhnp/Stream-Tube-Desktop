@@ -30,8 +30,8 @@ class AppContainer(val context: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val settings = SettingsRepository(context, scope)
     val db = AppDatabase.build(context)
-    val youtube = YouTubeRepository()
     val account = com.streamtube.app.data.account.AccountRepository(secureStore(context))
+    val youtube = YouTubeRepository(account)
     val library = LibraryRepository(db, settings)
     val feed = FeedRepository(db, youtube)
     val sponsorBlock = SponsorBlock()
@@ -109,7 +109,10 @@ class AppContainer(val context: Context) {
                     NetworkOptions.proxyHost = s.proxyHost
                     NetworkOptions.proxyPort = s.proxyPort
                     initialized = true
-                    if (changed) scope.launch(Dispatchers.IO) { com.streamtube.app.data.net.Http.evictConnections() }
+                    if (changed) {
+                        youtube.resetAuthPreference()
+                        scope.launch(Dispatchers.IO) { com.streamtube.app.data.net.Http.evictConnections() }
+                    }
                 }
         }
         scope.launch {

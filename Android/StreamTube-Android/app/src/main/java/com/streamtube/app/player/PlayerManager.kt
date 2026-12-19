@@ -548,10 +548,10 @@ class PlayerManager(
         val name = e::class.java.simpleName
         val msg = e.message.orEmpty()
         return when {
-            name.contains("AgeRestricted") -> "This video is age-restricted. The Android app can't play age-restricted videos yet, even when you're signed in."
+            name.contains("AgeRestricted") -> "This video is age-restricted. Sign in with a code in Settings › Account to play it."
             name.contains("Private") -> "This video is private."
             name.contains("Geographic") -> "This video isn't available in your country."
-            name.contains("ReCaptcha") || msg.contains("bot", true) -> "YouTube asked to confirm you're not a bot. Try again in a little while, or switch networks."
+            name.contains("ReCaptcha") || msg.contains("bot", true) -> "YouTube asked to confirm you're not a bot. Sign in with a code in Settings › Account, or try another proxy node."
             name.contains("ContentNotAvailable") -> msg.ifBlank { "This video is unavailable." }
             e is java.io.IOException -> "Couldn't reach YouTube. Check your connection."
             else -> msg.ifBlank { "Something went wrong loading this video." }

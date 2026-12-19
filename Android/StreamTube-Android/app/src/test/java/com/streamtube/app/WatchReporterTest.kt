@@ -1,6 +1,8 @@
 package com.streamtube.app
 
 import com.streamtube.app.data.account.Tracking
+import com.streamtube.app.data.innertube.AuthenticatedStreamExtractor
+import com.streamtube.app.data.innertube.InnerTube
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -60,5 +62,89 @@ class WatchReporterTest {
         assertEquals(Tracking.TV5_VERSION, tv["cver"])
         assertEquals("TV", tv["cplatform"])
         assertEquals("Tizen", tv["cos"])
+    }
+
+    @Test fun authenticatedStreamFallbackDetectsBotAndAgeErrors() {
+        assertTrue(AuthenticatedStreamExtractor.isBotCheckError(Exception("Sign in to confirm you're not a bot")))
+        assertTrue(AuthenticatedStreamExtractor.isBotCheckError(Exception("LOGIN_REQUIRED: please sign in")))
+        assertTrue(AuthenticatedStreamExtractor.shouldFallback(Exception("Sign in to verify your age")))
+        assertFalse(AuthenticatedStreamExtractor.isBotCheckError(Exception("Video unavailable")))
+        assertFalse(AuthenticatedStreamExtractor.shouldFallback(Exception("Socket timeout")))
+    }
+
+    @Test fun authenticatedStreamParsesFormatsCipherAndStoryboards() {
+        val q = AuthenticatedStreamExtractor.parseQueryParams("s=abc%3D123&sp=sig&url=https%3A%2F%2Fexample.com%2Fv%3Fa%3D1")
+        assertEquals("abc=123", q["s"])
+        assertEquals("sig", q["sp"])
+        assertEquals("https://example.com/v?a=1", q["url"])
+
+        val (mime, codec) = AuthenticatedStreamExtractor.parseMimeAndCodec("""video/mp4; codecs="avc1.640028"""")
+        assertEquals("video/mp4", mime)
+        assertEquals("avc1.640028", codec)
+
+        val playerJson = InnerTube.parse(
+            """
+            {
+              "videoDetails": {
+                "videoId": "dQw4w9WgXcQ",
+                "title": "Test Video",
+                "author": "Test Channel",
+                "channelId": "UC1234567890",
+                "lengthSeconds": "212",
+                "viewCount": "1000",
+                "shortDescription": "Desc"
+              },
+              "streamingData": {
+                "adaptiveFormats": [
+                  {
+                    "itag": 137,
+                    "url": "https://rr1.googlevideo.com/videoplayback?v=1",
+                    "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                    "bitrate": 2500000,
+                    "width": 1920,
+                    "height": 1080,
+                    "fps": 30,
+                    "qualityLabel": "1080p",
+                    "initRange": {"start": "0", "end": "740"},
+                    "indexRange": {"start": "741", "end": "1200"}
+                  },
+                  {
+                    "itag": 251,
+                    "url": "https://rr1.googlevideo.com/videoplayback?a=1",
+                    "mimeType": "audio/webm; codecs=\"opus\"",
+                    "bitrate": 130000,
+                    "audioSampleRate": "48000",
+                    "audioChannels": 2,
+                    "audioTrack": {"id": "en.4", "displayName": "English original", "audioIsDefault": true},
+                    "initRange": {"start": "0", "end": "300"},
+                    "indexRange": {"start": "301", "end": "900"}
+                  }
+                ]
+              },
+              "storyboards": {
+                "playerStoryboardSpecRenderer": {
+                  "spec": "https://i.ytimg.com/sb/dQw4w9WgXcQ/storyboard3_L${'$'}L/${'$'}N.jpg?sqp=abc|160#90#20#5#5#2000#M${'$'}M#rs123"
+                }
+              }
+            }
+            """.trimIndent()
+        )
+        val details = AuthenticatedStreamExtractor.buildVideoDetails("dQw4w9WgXcQ", playerJson, null) { f ->
+            (f as? kotlinx.serialization.json.JsonObject)?.get("url")?.let {
+                (it as? kotlinx.serialization.json.JsonPrimitive)?.content
+            }
+        }
+        assertEquals("Test Video", details.title)
+        assertEquals(1, details.videoStreams.size)
+        assertEquals(1080, details.videoStreams[0].height)
+        assertTrue(details.videoStreams[0].hasIndex)
+        assertEquals(1, details.audioStreams.size)
+        assertEquals("en", details.audioStreams[0].language)
+        assertTrue(details.audioStreams[0].isOriginalAudio)
+        assertEquals(1, details.storyboards.size)
+        assertEquals(
+            "https://i.ytimg.com/sb/dQw4w9WgXcQ/storyboard3_L0/M0.jpg?sqp=abc&sigh=rs123",
+            details.storyboards[0].urls[0],
+        )
     }
 }
