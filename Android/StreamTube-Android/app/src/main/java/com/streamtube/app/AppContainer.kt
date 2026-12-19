@@ -109,10 +109,7 @@ class AppContainer(val context: Context) {
                     NetworkOptions.proxyHost = s.proxyHost
                     NetworkOptions.proxyPort = s.proxyPort
                     initialized = true
-                    if (changed) {
-                        youtube.resetAuthPreference()
-                        scope.launch(Dispatchers.IO) { com.streamtube.app.data.net.Http.evictConnections() }
-                    }
+                    if (changed) scope.launch(Dispatchers.IO) { com.streamtube.app.data.net.Http.evictConnections() }
                 }
         }
         scope.launch {

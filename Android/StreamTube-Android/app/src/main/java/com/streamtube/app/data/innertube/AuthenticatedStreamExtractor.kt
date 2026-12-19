@@ -31,18 +31,26 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 
 /**
- * Authenticated stream extraction mirroring the desktop app (`src/api/streams.rs`):
+ * Fallback stream extraction mirroring the desktop app (`src/api/streams.rs`):
  *
- * When anonymous NewPipeExtractor hits YouTube's datacenter/proxy bot check
- * ("Sign in to confirm you're not a bot" / `LOGIN_REQUIRED`) or age restriction,
- * this extractor fetches `youtubei/v1/player` using the user's signed-in TV OAuth
- * token (`TVHTML5` client, priority 1) or Google browser session cookies (`WEB`
- * client, fallback), decrypts `signatureCipher` and `n` throttling parameters via
- * NewPipeExtractor's bundled [YoutubeJavaScriptPlayerManager], and enriches watch-page
- * metadata (related videos, channel avatar, chapters, likes) via `youtubei/v1/next`.
+ * When NewPipeExtractor's default `visionOS` client fails (bot check, YouTube Kids,
+ * age restriction, or transient client refusal), tries proven direct-URL InnerTube
+ * clients (`ANDROID_VR` -> `IOS` -> `ANDROID`, none of which require `signatureCipher`
+ * or `n` JS solving), and then authenticated `TVHTML5` / `WEB` only when JS challenge
+ * solving succeeds AND a `Range: bytes=0-0` probe confirms HTTP 200/206.
+ *
+ * Never returns undecoded `n=` URLs or unverified broken streams to ExoPlayer.
  */
 internal object AuthenticatedStreamExtractor {
     private const val ORIGIN = "https://www.youtube.com"
+    private const val ANDROID_VR_VERSION = "1.65.10"
+    private const val ANDROID_VR_UA =
+        "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+    private const val IOS_VERSION = "20.10.4"
+    private const val IOS_UA = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+    private const val ANDROID_VERSION = "20.10.38"
+    private const val ANDROID_UA = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
+
     private val JSON_TYPE = "application/json".toMediaType()
     private val CODEC_RE = Regex("""codecs="([^"]+)"""")
 
@@ -64,19 +72,42 @@ internal object AuthenticatedStreamExtractor {
         return false
     }
 
-    /** True when retrying with the user's signed-in account can resolve [e]. */
-    fun shouldFallback(e: Throwable): Boolean {
+    /** True when trying alternate InnerTube clients / signed-in session can resolve [e]. */
+    fun shouldFallback(e: Throwable, signedIn: Boolean = false): Boolean {
+        if (isNonRecoverableError(e, signedIn)) return false
         if (isBotCheckError(e)) return true
         var cur: Throwable? = e
         while (cur != null) {
             val name = cur::class.java.simpleName
             val msg = cur.message.orEmpty()
             if (name.contains("AgeRestricted", ignoreCase = true) ||
-                name.contains("PrivateContent", ignoreCase = true) ||
                 name.contains("SignIn", ignoreCase = true) ||
+                name.contains("ContentNotAvailable", ignoreCase = true) ||
+                (signedIn && name.contains("PrivateContent", ignoreCase = true)) ||
                 msg.contains("sign in", ignoreCase = true) ||
                 msg.contains("verify your age", ignoreCase = true) ||
-                msg.contains("age-restricted", ignoreCase = true)
+                msg.contains("age-restricted", ignoreCase = true) ||
+                msg.contains("UNPLAYABLE", ignoreCase = true)
+            ) return true
+            cur = cur.cause
+        }
+        return false
+    }
+
+    private fun isNonRecoverableError(e: Throwable, signedIn: Boolean): Boolean {
+        var cur: Throwable? = e
+        while (cur != null) {
+            val name = cur::class.java.simpleName
+            val msg = cur.message.orEmpty()
+            if (name.contains("Geographic", ignoreCase = true) ||
+                name.contains("AccountTerminated", ignoreCase = true) ||
+                name.contains("PaidContent", ignoreCase = true) ||
+                (!signedIn && name.contains("PrivateContent", ignoreCase = true)) ||
+                msg.contains("LIVE_STREAM_OFFLINE", ignoreCase = true) ||
+                msg.contains("will begin in", ignoreCase = true) ||
+                msg.contains("Premieres in", ignoreCase = true) ||
+                msg.contains("available in your country", ignoreCase = true) ||
+                msg.contains("members-only", ignoreCase = true)
             ) return true
             cur = cur.cause
         }
@@ -84,15 +115,13 @@ internal object AuthenticatedStreamExtractor {
     }
 
     /**
-     * Extracts playable [VideoDetails] using the signed-in TV OAuth token first,
-     * falling back to Google browser session cookies if available.
+     * Tries direct-URL mobile/VR clients first (`ANDROID_VR` -> `IOS` -> `ANDROID`), then
+     * authenticated `TVHTML5` / `WEB` if signed in. Every candidate is verified with a fast
+     * `Range: bytes=0-0` HTTP 200/206 probe so broken/throttled URLs never reach ExoPlayer.
      */
-    suspend fun extract(videoId: String, account: AccountRepository): VideoDetails = coroutineScope {
-        val tvAuth = account.tvAuth()
-        val webAuth = account.webAuth()
-        if (tvAuth == null && webAuth == null) {
-            throw IOException("Not signed in")
-        }
+    suspend fun extract(videoId: String, account: AccountRepository?): VideoDetails = coroutineScope {
+        val tvAuth = account?.tvAuth()
+        val webAuth = account?.webAuth()
 
         // Launch watch-page metadata enrichment (`next`) in parallel so it adds zero latency.
         val nextDeferred = async(Dispatchers.IO) {
@@ -108,34 +137,53 @@ internal object AuthenticatedStreamExtractor {
             }
         }
 
-        val sts = withContext(Dispatchers.IO) {
-            runCatching { YoutubeJavaScriptPlayerManager.getSignatureTimestamp(videoId)?.toLong() }.getOrNull()
+        val candidates: List<Pair<String, suspend () -> Pair<JsonElement, Boolean>>> = buildList {
+            add("ANDROID_VR" to { fetchAndroidVrPlayer(videoId) to false })
+            add("IOS" to { fetchIosPlayer(videoId) to false })
+            add("ANDROID" to { fetchAndroidPlayer(videoId) to false })
+            if (tvAuth != null) {
+                add("TV" to {
+                    val sts = withContext(Dispatchers.IO) {
+                        runCatching { YoutubeJavaScriptPlayerManager.getSignatureTimestamp(videoId)?.toLong() }.getOrNull()
+                    }
+                    fetchTvPlayer(videoId, tvAuth.token, sts) to true
+                })
+            }
+            if (webAuth != null) {
+                add("WEB" to {
+                    val sts = withContext(Dispatchers.IO) {
+                        runCatching { YoutubeJavaScriptPlayerManager.getSignatureTimestamp(videoId)?.toLong() }.getOrNull()
+                    }
+                    val r = fetchWebPlayer(videoId, webAuth, sts)
+                    if (J.bool(J.at(r, "/responseContext/mainAppWebResponseContext/loggedOut")) == true) {
+                        throw IOException("Google browser session expired")
+                    }
+                    r to true
+                })
+            }
         }
 
         var lastError: Exception? = null
-        var playerResponse: JsonElement? = null
-
-        if (tvAuth != null) {
+        for ((label, fetch) in candidates) {
             try {
-                val r = fetchTvPlayer(videoId, tvAuth.token, sts)
-                ensurePlayable(r, "TV")
-                playerResponse = r
-            } catch (e: CancellationException) {
-                nextDeferred.cancel()
-                throw e
-            } catch (e: Exception) {
-                lastError = e
-            }
-        }
-
-        if (playerResponse == null && webAuth != null) {
-            try {
-                val r = fetchWebPlayer(videoId, webAuth, sts)
-                if (J.bool(J.at(r, "/responseContext/mainAppWebResponseContext/loggedOut")) == true) {
-                    throw IOException("Google browser session expired")
+                val (r, needsJsUnlock) = fetch()
+                ensurePlayable(r, label)
+                val details = withContext(Dispatchers.IO) {
+                    buildVideoDetails(
+                        videoId = videoId,
+                        player = r,
+                        next = nextDeferred.await(),
+                        unlockUrl = { f ->
+                            if (needsJsUnlock) unlockFormatUrlStrict(videoId, f)
+                            else J.str(f["url"])?.takeIf { it.isNotBlank() && !hasNParam(it) }
+                        },
+                    )
                 }
-                ensurePlayable(r, "WEB")
-                playerResponse = r
+                val probeUrl = pickProbeUrl(details) ?: throw IOException("$label returned no playable formats")
+                if (!probePlayableUrl(probeUrl)) {
+                    throw IOException("$label stream URL failed HTTP probe")
+                }
+                return@coroutineScope details
             } catch (e: CancellationException) {
                 nextDeferred.cancel()
                 throw e
@@ -144,27 +192,28 @@ internal object AuthenticatedStreamExtractor {
             }
         }
 
-        val r = playerResponse ?: run {
-            nextDeferred.cancel()
-            throw lastError ?: IOException("Signed-in playback failed")
-        }
+        nextDeferred.cancel()
+        throw lastError ?: IOException("All fallback stream clients failed")
+    }
 
-        val details = withContext(Dispatchers.IO) {
-            buildVideoDetails(
-                videoId = videoId,
-                player = r,
-                next = nextDeferred.await(),
-                unlockUrl = { f -> unlockFormatUrl(videoId, f) },
-            )
-        }
-        val hasPlayable = details.hlsUrl != null ||
-            details.dashUrl != null ||
-            (details.audioStreams.any { it.hasIndex } && details.videoStreams.any { it.hasIndex }) ||
-            details.muxedStreams.isNotEmpty()
-        if (!hasPlayable) {
-            throw IOException("Signed-in player returned no playable formats")
-        }
-        details
+    private fun pickProbeUrl(d: VideoDetails): String? {
+        if (d.isLive) return d.hlsUrl ?: d.dashUrl
+        val hasDash = d.audioStreams.any { it.hasIndex } && d.videoStreams.any { it.hasIndex }
+        if (hasDash) return d.videoStreams.first { it.hasIndex }.url
+        return d.muxedStreams.firstOrNull()?.url ?: d.hlsUrl ?: d.dashUrl
+    }
+
+    private suspend fun probePlayableUrl(url: String): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", Http.BROWSER_UA)
+                .header("Range", "bytes=0-0")
+                .build()
+            Http.mediaClient.newCall(req).execute().use { resp ->
+                resp.code == 200 || resp.code == 206
+            }
+        }.getOrDefault(false)
     }
 
     private fun ensurePlayable(r: JsonElement, label: String) {
@@ -174,6 +223,94 @@ internal object AuthenticatedStreamExtractor {
             ?: J.optText(J.at(r, "/playabilityStatus/errorScreen/playerErrorMessageRenderer/reason"))
             ?: status.ifBlank { "UNPLAYABLE" }
         throw IOException("$label: $reason ($status)")
+    }
+
+    private suspend fun fetchAndroidVrPlayer(videoId: String): JsonElement = withContext(Dispatchers.IO) {
+        val gl = InnerTube.resolveRegion(InnerTube.region, "")
+        val body = buildJsonObject {
+            put("videoId", videoId)
+            put("contentCheckOk", true)
+            put("racyCheckOk", true)
+            putJsonObject("context") {
+                putJsonObject("client") {
+                    put("clientName", "ANDROID_VR")
+                    put("clientVersion", ANDROID_VR_VERSION)
+                    put("deviceMake", "Oculus")
+                    put("deviceModel", "Quest 3")
+                    put("osName", "Android")
+                    put("osVersion", "12L")
+                    put("androidSdkVersion", 32)
+                    put("hl", InnerTube.language)
+                    put("gl", gl)
+                }
+            }
+        }
+        postPlayer(body, ANDROID_VR_UA, "28", ANDROID_VR_VERSION)
+    }
+
+    private suspend fun fetchIosPlayer(videoId: String): JsonElement = withContext(Dispatchers.IO) {
+        val gl = InnerTube.resolveRegion(InnerTube.region, "")
+        val body = buildJsonObject {
+            put("videoId", videoId)
+            put("contentCheckOk", true)
+            put("racyCheckOk", true)
+            putJsonObject("context") {
+                putJsonObject("client") {
+                    put("clientName", "IOS")
+                    put("clientVersion", IOS_VERSION)
+                    put("deviceMake", "Apple")
+                    put("deviceModel", "iPhone16,2")
+                    put("osName", "iOS")
+                    put("osVersion", "18.3.2.22D82")
+                    put("hl", InnerTube.language)
+                    put("gl", gl)
+                }
+            }
+        }
+        postPlayer(body, IOS_UA, "5", IOS_VERSION)
+    }
+
+    private suspend fun fetchAndroidPlayer(videoId: String): JsonElement = withContext(Dispatchers.IO) {
+        val gl = InnerTube.resolveRegion(InnerTube.region, "")
+        val body = buildJsonObject {
+            put("videoId", videoId)
+            put("contentCheckOk", true)
+            put("racyCheckOk", true)
+            putJsonObject("context") {
+                putJsonObject("client") {
+                    put("clientName", "ANDROID")
+                    put("clientVersion", ANDROID_VERSION)
+                    put("osName", "Android")
+                    put("osVersion", "14")
+                    put("androidSdkVersion", 34)
+                    put("hl", InnerTube.language)
+                    put("gl", gl)
+                }
+            }
+        }
+        postPlayer(body, ANDROID_UA, "3", ANDROID_VERSION)
+    }
+
+    private suspend fun postPlayer(
+        body: JsonObject,
+        userAgent: String,
+        clientId: String,
+        clientVersion: String,
+        bearerToken: String? = null,
+    ): JsonElement = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .post(body.toString().toRequestBody(JSON_TYPE))
+            .header("User-Agent", userAgent)
+            .header("X-YouTube-Client-Name", clientId)
+            .header("X-YouTube-Client-Version", clientVersion)
+            .header("Origin", ORIGIN)
+            .apply { if (bearerToken != null) header("Authorization", "Bearer $bearerToken") }
+            .build()
+        Http.client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IOException("player($clientId) answered HTTP ${resp.code}")
+            InnerTube.parse(resp.body.string())
+        }
     }
 
     private suspend fun fetchTvPlayer(videoId: String, token: String, sts: Long?): JsonElement =
@@ -204,19 +341,7 @@ internal object AuthenticatedStreamExtractor {
                     }
                 }
             }
-            val req = Request.Builder()
-                .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-                .post(body.toString().toRequestBody(JSON_TYPE))
-                .header("User-Agent", Tracking.TV5_UA)
-                .header("Authorization", "Bearer $token")
-                .header("X-YouTube-Client-Name", "7")
-                .header("X-YouTube-Client-Version", Tracking.TV5_VERSION)
-                .header("Origin", ORIGIN)
-                .build()
-            Http.client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) throw IOException("TV player answered HTTP ${resp.code}")
-                InnerTube.parse(resp.body.string())
-            }
+            postPlayer(body, Tracking.TV5_UA, "7", Tracking.TV5_VERSION, bearerToken = token)
         }
 
     private suspend fun fetchWebPlayer(videoId: String, auth: InnerTubeAuth.Cookies, sts: Long?): JsonElement =
@@ -234,7 +359,14 @@ internal object AuthenticatedStreamExtractor {
             }
         }
 
-    private fun unlockFormatUrl(videoId: String, format: JsonElement): String? {
+    internal fun hasNParam(url: String): Boolean = url.contains("&n=") || url.contains("?n=")
+
+    /**
+     * Strictly unlocks `signatureCipher` and `n` throttling parameters.
+     * Unlike a lenient fallback, if a URL contains an `n=` parameter and JS deobfuscation
+     * fails, this returns `null` rather than handing a 403/throttled URL to ExoPlayer.
+     */
+    private fun unlockFormatUrlStrict(videoId: String, format: JsonElement): String? {
         val rawUrl = J.str(format["url"])?.takeIf { it.isNotBlank() }
         val signedUrl = if (rawUrl != null) {
             rawUrl
@@ -250,9 +382,10 @@ internal object AuthenticatedStreamExtractor {
             val sep = if ('?' in baseUrl) '&' else '?'
             "$baseUrl$sep${URLEncoder.encode(sp, "UTF-8")}=${URLEncoder.encode(deciphered, "UTF-8")}"
         }
+        if (!hasNParam(signedUrl)) return signedUrl
         return runCatching {
             YoutubeJavaScriptPlayerManager.getUrlWithThrottlingParameterDeobfuscated(videoId, signedUrl)
-        }.getOrDefault(signedUrl)
+        }.getOrNull()?.takeIf { it.isNotBlank() && it != signedUrl }
     }
 
     internal fun parseQueryParams(query: String): Map<String, String> {
@@ -434,6 +567,13 @@ internal object AuthenticatedStreamExtractor {
 
         val owner = J.find(next, "videoOwnerRenderer")
         val primary = J.find(next, "videoPrimaryInfoRenderer")
+        val resolvedTitle = J.str(vd["title"])?.takeIf { it.isNotBlank() }
+            ?: J.optText(primary["title"])
+            ?: J.optText(mf["title"])
+            ?: videoId
+        val resolvedAuthor = J.str(vd["author"])?.takeIf { it.isNotBlank() }
+            ?: J.optText(owner["title"])
+            ?: J.str(mf["ownerChannelName"]).orEmpty()
         val channelAvatar = J.bestThumb(owner["thumbnail"])
         val subscribers = J.parseCount(J.optText(owner["subscriberCountText"]))
         val verified = owner["badges"]?.toString().orEmpty().contains("VERIFIED")
@@ -461,10 +601,10 @@ internal object AuthenticatedStreamExtractor {
 
         return VideoDetails(
             id = videoId,
-            title = J.str(vd["title"]).orEmpty().ifBlank { videoId },
+            title = resolvedTitle,
             description = J.str(vd["shortDescription"]).orEmpty(),
             descriptionIsHtml = false,
-            channelName = J.str(vd["author"]).orEmpty(),
+            channelName = resolvedAuthor,
             channelUrl = channelUrl,
             channelAvatar = channelAvatar,
             channelSubscribers = subscribers,

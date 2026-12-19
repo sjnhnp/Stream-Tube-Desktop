@@ -68,8 +68,12 @@ class WatchReporterTest {
         assertTrue(AuthenticatedStreamExtractor.isBotCheckError(Exception("Sign in to confirm you're not a bot")))
         assertTrue(AuthenticatedStreamExtractor.isBotCheckError(Exception("LOGIN_REQUIRED: please sign in")))
         assertTrue(AuthenticatedStreamExtractor.shouldFallback(Exception("Sign in to verify your age")))
+        assertFalse(AuthenticatedStreamExtractor.shouldFallback(Exception("Got error LIVE_STREAM_OFFLINE: This live event will begin in 47 minutes.")))
+        assertFalse(AuthenticatedStreamExtractor.shouldFallback(Exception("The uploader has not made this video available in your country")))
         assertFalse(AuthenticatedStreamExtractor.isBotCheckError(Exception("Video unavailable")))
         assertFalse(AuthenticatedStreamExtractor.shouldFallback(Exception("Socket timeout")))
+        assertTrue(AuthenticatedStreamExtractor.hasNParam("https://rr1.googlevideo.com/videoplayback?expire=1&n=abc"))
+        assertFalse(AuthenticatedStreamExtractor.hasNParam("https://rr1.googlevideo.com/videoplayback?expire=1&mn=abc"))
     }
 
     @Test fun authenticatedStreamParsesFormatsCipherAndStoryboards() {
