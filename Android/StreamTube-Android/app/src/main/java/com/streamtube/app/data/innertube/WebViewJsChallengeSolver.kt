@@ -208,8 +208,10 @@ internal object WebViewJsChallengeSolver {
                 resultDeferred.await()
             }
         } catch (e: Exception) {
-            withContext(Dispatchers.Main.immediate) {
-                destroyWebViewOnMain()
+            if (e !is kotlinx.coroutines.CancellationException || e is kotlinx.coroutines.TimeoutCancellationException) {
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main.immediate) {
+                    destroyWebViewOnMain()
+                }
             }
             throw e
         } finally {

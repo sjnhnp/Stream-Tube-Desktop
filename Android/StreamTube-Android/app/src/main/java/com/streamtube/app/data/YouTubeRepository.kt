@@ -123,6 +123,18 @@ class YouTubeRepository(
     private val videoScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
     private val videoLoads = ConcurrentHashMap<String, Deferred<VideoDetails>>()
 
+    /**
+     * Self-healing bot-check fast-path: set ONLY after NewPipe actually hits a bot check AND
+     * [AuthenticatedStreamExtractor] returns a probe-verified stream. Skips NewPipe's 3-5s
+     * failing loop on subsequent videos for 15 minutes; immediately clears and falls back to
+     * NewPipe if authenticated extraction ever fails or network settings change.
+     */
+    @Volatile private var botCheckFastPathUntilMs: Long = 0L
+
+    fun resetBotCheckFastPath() {
+        botCheckFastPathUntilMs = 0L
+    }
+
     fun cachedDetails(id: String): VideoDetails? = synchronized(detailsCache) {
         detailsCache[id]?.takeIf { System.currentTimeMillis() - it.first < 4 * 3600_000L }?.second
     }
@@ -156,20 +168,38 @@ class YouTubeRepository(
     }
 
     private suspend fun fetchVideoDetails(id: String): VideoDetails {
+        val signedIn = account?.signedIn == true
+        val now = System.currentTimeMillis()
+        if (signedIn && now < botCheckFastPathUntilMs) {
+            try {
+                return com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.extract(
+                    id, account, preferAuthenticated = true,
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                botCheckFastPathUntilMs = 0L
+            }
+        }
         return try {
             val info = StreamInfo.getInfo(yt, "https://www.youtube.com/watch?v=$id")
             mapDetails(id, info)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: Exception) {
-            val signedIn = account?.signedIn == true
             if (!com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.shouldFallback(e, signedIn)) {
                 throw e
             }
+            val isBot = com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.isBotCheckError(e)
+            val preferAuth = isBot || com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.isAgeRestrictedError(e)
             try {
-                val preferAuth = com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.isBotCheckError(e) ||
-                    com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.isAgeRestrictedError(e)
-                com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.extract(id, account, preferAuthenticated = preferAuth)
+                com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.extract(
+                    id, account, preferAuthenticated = preferAuth,
+                ).also {
+                    if (isBot && signedIn) {
+                        botCheckFastPathUntilMs = System.currentTimeMillis() + 15 * 60_000L
+                    }
+                }
             } catch (ae: kotlinx.coroutines.CancellationException) {
                 throw ae
             } catch (_: Exception) {
@@ -234,6 +264,7 @@ class YouTubeRepository(
     fun knownAvatar(channelUrl: String): String? = channelAvatarCache[channelUrl]
 
     fun clearCaches() {
+        botCheckFastPathUntilMs = 0L
         synchronized(detailsCache) { detailsCache.clear() }
         channelAvatarCache.clear()
         avatarMisses.clear()

@@ -192,4 +192,109 @@ class WatchReporterTest {
         assertEquals("sig_solved", WebViewJsChallengeSolver.extractQueryParam(unlocked, "sig"))
         assertEquals("1", WebViewJsChallengeSolver.extractQueryParam(unlocked, "expire"))
     }
+
+    @Test fun tvPlayerOmittedMetadataIsFilledFromWebNextIncludingRelatedLockups() {
+        val tvPlayer = InnerTube.parse(
+            """
+            {
+              "videoDetails": {
+                "videoId": "NcAsvehAMg8",
+                "lengthSeconds": "1530",
+                "channelId": "UC_tvbs_123"
+              },
+              "streamingData": {
+                "adaptiveFormats": [
+                  {
+                    "itag": 137,
+                    "url": "https://rr1.googlevideo.com/videoplayback?itag=137",
+                    "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                    "bitrate": 2400000, "width": 1920, "height": 1080, "fps": 30,
+                    "initRange": {"start": "0", "end": "700"},
+                    "indexRange": {"start": "701", "end": "2000"}
+                  },
+                  {
+                    "itag": 251,
+                    "url": "https://rr1.googlevideo.com/videoplayback?itag=251",
+                    "mimeType": "audio/webm; codecs=\"opus\"",
+                    "bitrate": 128000,
+                    "initRange": {"start": "0", "end": "300"},
+                    "indexRange": {"start": "301", "end": "900"}
+                  }
+                ]
+              }
+            }
+            """.trimIndent()
+        )
+        val webNext = InnerTube.parse(
+            """
+            {
+              "contents": {
+                "twoColumnWatchNextResults": {
+                  "results": {
+                    "results": {
+                      "contents": [
+                        {
+                          "videoPrimaryInfoRenderer": {
+                            "title": { "runs": [{ "text": "【完整版中集】TVBS 戰情室" }] },
+                            "viewCount": { "videoViewCountRenderer": { "viewCount": { "simpleText": "4,322 views" } } }
+                          }
+                        },
+                        {
+                          "videoSecondaryInfoRenderer": {
+                            "owner": {
+                              "videoOwnerRenderer": {
+                                "title": { "runs": [{ "text": "TVBS Situation Room" }] },
+                                "thumbnail": { "thumbnails": [{ "url": "https://yt3.ggpht.com/avatar=s176", "width": 176, "height": 176 }] },
+                                "subscriberCountText": { "simpleText": "1.2M subscribers" }
+                              }
+                            },
+                            "attributedDescription": { "content": "TVBS full description line" }
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  "secondaryResults": {
+                    "secondaryResults": {
+                      "results": [
+                        {
+                          "lockupViewModel": {
+                            "contentId": "MxQI0KE4oNo",
+                            "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                            "metadata": {
+                              "lockupMetadataViewModel": {
+                                "title": { "content": "【完整版下集】推薦影片" },
+                                "metadata": {
+                                  "contentMetadataViewModel": {
+                                    "metadataRows": [
+                                      { "metadataParts": [{ "text": { "content": "TVBS Situation Room" } }] }
+                                    ]
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+            """.trimIndent()
+        ) as kotlinx.serialization.json.JsonObject
+
+        val details = AuthenticatedStreamExtractor.buildVideoDetails("NcAsvehAMg8", tvPlayer, webNext) { f ->
+            (f as? kotlinx.serialization.json.JsonObject)?.get("url")?.let {
+                (it as? kotlinx.serialization.json.JsonPrimitive)?.content
+            }
+        }
+        assertEquals("【完整版中集】TVBS 戰情室", details.title)
+        assertEquals("TVBS Situation Room", details.channelName)
+        assertEquals("https://yt3.ggpht.com/avatar=s176", details.channelAvatar)
+        assertEquals("TVBS full description line", details.description)
+        assertEquals(4322L, details.viewCount)
+        assertEquals(1, details.related.size)
+        assertEquals("MxQI0KE4oNo", (details.related[0] as com.streamtube.app.data.model.VideoItem).id)
+    }
 }

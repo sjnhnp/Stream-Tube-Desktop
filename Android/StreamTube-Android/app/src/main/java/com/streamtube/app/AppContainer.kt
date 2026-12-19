@@ -111,7 +111,10 @@ class AppContainer(val context: Context) {
                     NetworkOptions.proxyHost = s.proxyHost
                     NetworkOptions.proxyPort = s.proxyPort
                     initialized = true
-                    if (changed) scope.launch(Dispatchers.IO) { com.streamtube.app.data.net.Http.evictConnections() }
+                    if (changed) {
+                        youtube.resetBotCheckFastPath()
+                        scope.launch(Dispatchers.IO) { com.streamtube.app.data.net.Http.evictConnections() }
+                    }
                 }
         }
         scope.launch {
@@ -131,6 +134,14 @@ class AppContainer(val context: Context) {
             account.account.map { it != null }.distinctUntilChanged().collect { signedIn ->
                 if (signedIn && wasSignedIn != null && wasSignedIn == false) accountSync.sync()
                 else if (signedIn && wasSignedIn == null) accountSync.syncIfStale()
+                if (signedIn && !com.streamtube.app.util.DeviceProfile.isLowRam(context)) {
+                    // Warm the TV player script + sts on IO (no WebView created) so the first
+                    // bot-check fallback skips the 2.7 MB download.
+                    scope.launch(Dispatchers.IO) {
+                        runCatching { com.streamtube.app.data.innertube.WebViewJsChallengeSolver.fetchTvPlayerScript() }
+                    }
+                }
+                if (!signedIn) youtube.resetBotCheckFastPath()
                 wasSignedIn = signedIn
             }
         }

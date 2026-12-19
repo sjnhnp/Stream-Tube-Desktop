@@ -130,12 +130,14 @@ internal object AuthenticatedStreamExtractor {
 
     /**
      * Fallback stream extraction:
-     * - When [preferAuthenticated] is true (bot check / age restriction) and a TV sign-in is active,
-     *   tries signed-in `TVHTML5` (with V8 EJS solver + HTTP 206 warmup probe) FIRST so proxy
-     *   bot checks are skipped immediately, then falls through to `ANDROID_VR` / `IOS` / `ANDROID` / `WEB`.
-     * - Otherwise tries direct-URL clients (`ANDROID_VR` -> `IOS` -> `ANDROID`) first, then `TV` / `WEB`.
-     * Every candidate is verified with a `Range: bytes=0-0` HTTP 200/206 probe so broken/throttled
-     * URLs never reach ExoPlayer.
+     * - Always fetches watch-page metadata + recommendations via `WEB /next` (never `TV /next`,
+     *   which omits `videoPrimaryInfoRenderer`, `videoOwnerRenderer`, and `twoColumnWatchNextResults`).
+     * - Probes playable URLs in parallel with `WEB /next` so metadata fetching never stalls playback.
+     * - When [preferAuthenticated] is true and a TV sign-in is active, races `ANDROID_VR` (instant
+     *   0ms HTTP 206 if not bot-checked on this proxy) concurrently against signed-in `TVHTML5`
+     *   (V8 EJS solver + HTTP 206 warmup probe), then falls through to `IOS` / `ANDROID` / `WEB`.
+     * - Every candidate is verified with a `Range: bytes=0-0` HTTP 200/206 probe so broken/throttled
+     *   URLs never reach ExoPlayer.
      */
     suspend fun extract(
         videoId: String,
@@ -145,16 +147,12 @@ internal object AuthenticatedStreamExtractor {
         val tvAuth = account?.tvAuth()
         val webAuth = account?.webAuth()
 
-        // Launch watch-page metadata enrichment (`next`) in parallel so it adds zero latency.
+        // Always use WEB client for `/next` (with web cookies if signed in via browser, else
+        // anonymous WEB). `TV /next` uses TV-only renderers that lack title/owner/related lockups.
         val nextDeferred = async(Dispatchers.IO) {
-            withTimeoutOrNull(4_000L) {
+            withTimeoutOrNull(8_000L) {
                 runCatching {
-                    val (client, auth) = when {
-                        webAuth != null -> InnerTube.Client.WEB to webAuth
-                        tvAuth != null -> InnerTube.Client.TV to tvAuth
-                        else -> InnerTube.Client.WEB to null
-                    }
-                    InnerTube.call("next", client, auth) { put("videoId", videoId) }
+                    InnerTube.call("next", InnerTube.Client.WEB, webAuth) { put("videoId", videoId) }
                 }.getOrNull()
             }
         }
@@ -163,6 +161,56 @@ internal object AuthenticatedStreamExtractor {
         var cachedTvScript: WebViewJsChallengeSolver.TvPlayerScript? = null
         suspend fun playerScript(): WebViewJsChallengeSolver.TvPlayerScript =
             cachedTvScript ?: WebViewJsChallengeSolver.fetchTvPlayerScript().also { cachedTvScript = it }
+
+        data class VerifiedCandidate(
+            val player: JsonElement,
+            val solvedUrls: Map<JsonElement, String>?,
+        )
+
+        suspend fun tryCandidate(
+            label: String,
+            fetch: suspend () -> Triple<JsonElement, WebViewJsChallengeSolver.TvPlayerScript?, Boolean>,
+        ): VerifiedCandidate {
+            val (r, script, warmupProbe) = fetch()
+            ensurePlayable(r, label)
+            val solvedUrls = if (script != null) {
+                solveFormatUrlsWithEjs(r, script)
+            } else {
+                null
+            }
+            val unlock: (JsonElement) -> String? = { f ->
+                if (solvedUrls != null) solvedUrls[f]
+                else J.str(f["url"])?.takeIf { it.isNotBlank() && !hasNParam(it) }
+            }
+            // Pick probe URL directly from player response so HTTP probing runs IN PARALLEL with `next`.
+            val provisional = buildVideoDetails(videoId, r, next = null, unlockUrl = unlock)
+            val probeUrl = pickProbeUrl(provisional) ?: throw IOException("$label returned no playable formats")
+            if (!probePlayableUrl(probeUrl, warmupRetries = warmupProbe)) {
+                throw IOException("$label stream URL failed HTTP probe")
+            }
+            return VerifiedCandidate(r, solvedUrls)
+        }
+
+        suspend fun finalize(winner: VerifiedCandidate): VideoDetails {
+            val hasPlayerTitle = !J.str(winner.player["videoDetails"]["title"]).isNullOrBlank()
+            val next = withTimeoutOrNull(if (hasPlayerTitle) 1_500L else 5_000L) {
+                nextDeferred.await()
+            }
+            return withContext(Dispatchers.IO) {
+                buildVideoDetails(
+                    videoId = videoId,
+                    player = winner.player,
+                    next = next,
+                    unlockUrl = { f ->
+                        if (winner.solvedUrls != null) {
+                            winner.solvedUrls[f]
+                        } else {
+                            J.str(f["url"])?.takeIf { it.isNotBlank() && !hasNParam(it) }
+                        }
+                    },
+                )
+            }
+        }
 
         val tvCandidate: Pair<String, suspend () -> Triple<JsonElement, WebViewJsChallengeSolver.TvPlayerScript?, Boolean>>? =
             tvAuth?.let { auth ->
@@ -182,53 +230,76 @@ internal object AuthenticatedStreamExtractor {
                     Triple(r, script, true)
                 }
             }
-        val directCandidates: List<Pair<String, suspend () -> Triple<JsonElement, WebViewJsChallengeSolver.TvPlayerScript?, Boolean>>> = listOf(
-            "ANDROID_VR" to { Triple(fetchAndroidVrPlayer(videoId), null, false) },
+        val androidVrCandidate: Pair<String, suspend () -> Triple<JsonElement, WebViewJsChallengeSolver.TvPlayerScript?, Boolean>> =
+            "ANDROID_VR" to { Triple(fetchAndroidVrPlayer(videoId), null, false) }
+        val otherDirectCandidates: List<Pair<String, suspend () -> Triple<JsonElement, WebViewJsChallengeSolver.TvPlayerScript?, Boolean>>> = listOf(
             "IOS" to { Triple(fetchIosPlayer(videoId), null, false) },
             "ANDROID" to { Triple(fetchAndroidPlayer(videoId), null, false) },
         )
 
+        var lastError: Exception? = null
+
+        // When bot-checked/age-restricted and TV-signed-in, race ANDROID_VR (instant 0ms warmup
+        // when unblocked) in parallel with signed-in TVHTML5 (bypasses IP bot-checks).
+        if (preferAuthenticated && tvCandidate != null) {
+            val raced = coroutineScope {
+                val winner = kotlinx.coroutines.CompletableDeferred<VerifiedCandidate>()
+                val errors = java.util.Collections.synchronizedList(ArrayList<Exception>(2))
+                val remaining = java.util.concurrent.atomic.AtomicInteger(2)
+
+                fun launchRace(label: String, fetch: suspend () -> Triple<JsonElement, WebViewJsChallengeSolver.TvPlayerScript?, Boolean>) =
+                    async {
+                        try {
+                            val ok = tryCandidate(label, fetch)
+                            winner.complete(ok)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            errors.add(e)
+                            if (remaining.decrementAndGet() == 0 && !winner.isCompleted) {
+                                winner.completeExceptionally(errors.lastOrNull() ?: e)
+                            }
+                        }
+                    }
+
+                val vrJob = launchRace(androidVrCandidate.first, androidVrCandidate.second)
+                val tvJob = launchRace(tvCandidate.first, tvCandidate.second)
+                try {
+                    winner.await().also {
+                        vrJob.cancel()
+                        tvJob.cancel()
+                    }
+                } catch (e: CancellationException) {
+                    vrJob.cancel()
+                    tvJob.cancel()
+                    throw e
+                } catch (e: Exception) {
+                    vrJob.cancel()
+                    tvJob.cancel()
+                    lastError = e
+                    null
+                }
+            }
+            if (raced != null) return@coroutineScope finalize(raced)
+        }
+
         val candidates = buildList {
             if (preferAuthenticated) {
-                tvCandidate?.let { add(it) }
-                addAll(directCandidates)
+                if (tvCandidate == null) add(androidVrCandidate)
+                addAll(otherDirectCandidates)
                 webCandidate?.let { add(it) }
             } else {
-                addAll(directCandidates)
+                add(androidVrCandidate)
+                addAll(otherDirectCandidates)
                 tvCandidate?.let { add(it) }
                 webCandidate?.let { add(it) }
             }
         }
 
-        var lastError: Exception? = null
         for ((label, fetch) in candidates) {
             try {
-                val (r, script, warmupProbe) = fetch()
-                ensurePlayable(r, label)
-                val solvedUrls = if (script != null) {
-                    solveFormatUrlsWithEjs(r, script)
-                } else {
-                    null
-                }
-                val details = withContext(Dispatchers.IO) {
-                    buildVideoDetails(
-                        videoId = videoId,
-                        player = r,
-                        next = nextDeferred.await(),
-                        unlockUrl = { f ->
-                            if (solvedUrls != null) {
-                                solvedUrls[f]
-                            } else {
-                                J.str(f["url"])?.takeIf { it.isNotBlank() && !hasNParam(it) }
-                            }
-                        },
-                    )
-                }
-                val probeUrl = pickProbeUrl(details) ?: throw IOException("$label returned no playable formats")
-                if (!probePlayableUrl(probeUrl, warmupRetries = warmupProbe)) {
-                    throw IOException("$label stream URL failed HTTP probe")
-                }
-                return@coroutineScope details
+                val winner = tryCandidate(label, fetch)
+                return@coroutineScope finalize(winner)
             } catch (e: CancellationException) {
                 nextDeferred.cancel()
                 throw e
@@ -255,7 +326,9 @@ internal object AuthenticatedStreamExtractor {
      */
     private suspend fun probePlayableUrl(url: String, warmupRetries: Boolean = false): Boolean =
         withContext(Dispatchers.IO) {
-            val delaysMs = if (warmupRetries) longArrayOf(0L, 1_200L, 1_400L, 1_600L) else longArrayOf(0L)
+            // Poll tightly across YouTube's ~1.5-3s TV CDN activation window so playback starts
+            // immediately once the URL flips from 403 to 206 instead of oversleeping.
+            val delaysMs = if (warmupRetries) longArrayOf(0L, 350L, 450L, 550L, 650L, 750L, 850L) else longArrayOf(0L)
             for (waitMs in delaysMs) {
                 if (waitMs > 0L) delay(waitMs)
                 val code = runCatching {
@@ -652,15 +725,18 @@ internal object AuthenticatedStreamExtractor {
         val durationSec = J.long(vd["lengthSeconds"]) ?: 0L
         val storyboards = parseStoryboards(J.s(player, "/storyboards/playerStoryboardSpecRenderer/spec"), durationSec)
 
-        val channelId = J.str(vd["channelId"]).orEmpty()
+        val owner = J.find(next, "videoOwnerRenderer")
+        val primary = J.find(next, "videoPrimaryInfoRenderer")
+        val secondary = J.find(next, "videoSecondaryInfoRenderer")
+        val channelId = J.str(vd["channelId"])?.takeIf { it.isNotBlank() }
+            ?: J.s(owner, "/navigationEndpoint/browseEndpoint/browseId")?.takeIf { it.isNotBlank() }
+            ?: ""
         val channelUrl = if (channelId.isNotEmpty()) Items.channelUrl(channelId) else ""
         val isLive = J.bool(vd["isLive"]) == true || (J.bool(vd["isLiveContent"]) == true && durationSec == 0L)
         val tags = J.arr(vd["keywords"]).mapNotNull { J.str(it) }
         val category = J.str(mf["category"])?.takeIf { it.isNotBlank() }
         val publishDate = J.str(mf["publishDate"]) ?: J.str(mf["uploadDate"])
 
-        val owner = J.find(next, "videoOwnerRenderer")
-        val primary = J.find(next, "videoPrimaryInfoRenderer")
         val resolvedTitle = J.str(vd["title"])?.takeIf { it.isNotBlank() }
             ?: J.optText(primary["title"])
             ?: J.optText(mf["title"])
@@ -668,6 +744,11 @@ internal object AuthenticatedStreamExtractor {
         val resolvedAuthor = J.str(vd["author"])?.takeIf { it.isNotBlank() }
             ?: J.optText(owner["title"])
             ?: J.str(mf["ownerChannelName"]).orEmpty()
+        val resolvedDescription = J.str(vd["shortDescription"])?.takeIf { it.isNotBlank() }
+            ?: J.s(secondary, "/attributedDescription/content")?.takeIf { it.isNotBlank() }
+            ?: J.optText(secondary["description"]).orEmpty()
+        val resolvedViewCount = J.long(vd["viewCount"])
+            ?: J.parseCount(J.optText(J.at(primary, "/viewCount/videoViewCountRenderer/viewCount")))
         val channelAvatar = J.bestThumb(owner["thumbnail"])
         val subscribers = J.parseCount(J.optText(owner["subscriberCountText"]))
         val verified = owner["badges"]?.toString().orEmpty().contains("VERIFIED")
@@ -684,8 +765,9 @@ internal object AuthenticatedStreamExtractor {
             Chapter(title, startSec, J.bestThumb(m["thumbnail"]))
         }.distinctBy { it.startSec }
 
-        val related: List<ContentItem> = if (next != null) {
-            Items.collect(next).items.filterNot { it is VideoItem && it.id == videoId }
+        val relatedRoot = J.at(next, "/contents/twoColumnWatchNextResults/secondaryResults") ?: next
+        val related: List<ContentItem> = if (relatedRoot != null) {
+            Items.collect(relatedRoot).items.filterNot { it is VideoItem && it.id == videoId }
         } else {
             emptyList()
         }
@@ -696,14 +778,14 @@ internal object AuthenticatedStreamExtractor {
         return VideoDetails(
             id = videoId,
             title = resolvedTitle,
-            description = J.str(vd["shortDescription"]).orEmpty(),
+            description = resolvedDescription,
             descriptionIsHtml = false,
             channelName = resolvedAuthor,
             channelUrl = channelUrl,
             channelAvatar = channelAvatar,
             channelSubscribers = subscribers,
             channelVerified = verified,
-            viewCount = J.long(vd["viewCount"]) ?: -1L,
+            viewCount = resolvedViewCount,
             likeCount = likeCount,
             uploadedText = uploadedText,
             uploadedAt = uploadedAt,

@@ -428,7 +428,8 @@ class PlayerManager(
                 segmentsJob = scope.launch { loadSegments(video.id) }
             }
             try {
-                val details = yt.video(video.id)
+                val rawDetails = yt.video(video.id)
+                val details = mergeDetails(video, rawDetails)
                 if (details.isLive) {
                     resumeDeferred?.cancel()
                     segmentsJob?.cancel(); segmentsJob = null
@@ -477,7 +478,18 @@ class PlayerManager(
         }
     }
 
+    private fun mergeDetails(v: VideoItem, d: VideoDetails): VideoDetails = d.copy(
+        title = d.title.takeIf { it.isNotBlank() && it != d.id } ?: v.title.ifBlank { d.title },
+        channelName = d.channelName.ifBlank { v.channelName },
+        channelUrl = d.channelUrl.ifBlank { v.channelUrl },
+        channelAvatar = d.channelAvatar ?: v.channelAvatar,
+        thumbnail = d.thumbnail.ifBlank { v.thumbnail },
+    )
+
     private fun mergeItem(v: VideoItem, d: VideoDetails) = d.toVideoItem().copy(
+        title = d.title.takeIf { it.isNotBlank() && it != d.id } ?: v.title.ifBlank { d.title },
+        channelName = d.channelName.ifBlank { v.channelName },
+        channelUrl = d.channelUrl.ifBlank { v.channelUrl },
         thumbnail = v.thumbnail.ifBlank { d.thumbnail },
         channelAvatar = d.channelAvatar ?: v.channelAvatar,
     )
