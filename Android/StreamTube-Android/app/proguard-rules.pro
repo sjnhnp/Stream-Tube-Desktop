@@ -38,6 +38,12 @@
 # WorkManager instantiates workers by class name.
 -keep class com.streamtube.app.download.DownloadWorker { <init>(...); }
 
+# Offscreen WebView JS challenge solver bridge (@JavascriptInterface).
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keep class com.streamtube.app.data.innertube.WebViewJsChallengeSolver$EjsBridge { *; }
+
 -dontwarn okhttp3.internal.platform.**
 -dontwarn org.conscrypt.**
 -dontwarn org.bouncycastle.**

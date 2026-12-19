@@ -167,7 +167,9 @@ class YouTubeRepository(
                 throw e
             }
             try {
-                com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.extract(id, account)
+                val preferAuth = com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.isBotCheckError(e) ||
+                    com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.isAgeRestrictedError(e)
+                com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.extract(id, account, preferAuthenticated = preferAuth)
             } catch (ae: kotlinx.coroutines.CancellationException) {
                 throw ae
             } catch (_: Exception) {

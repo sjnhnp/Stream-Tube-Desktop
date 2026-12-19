@@ -15,6 +15,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
@@ -25,10 +26,8 @@ import kotlinx.serialization.json.putJsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.schabi.newpipe.extractor.services.youtube.YoutubeJavaScriptPlayerManager
 import java.io.IOException
 import java.net.URLDecoder
-import java.net.URLEncoder
 
 /**
  * Fallback stream extraction mirroring the desktop app (`src/api/streams.rs`):
@@ -66,6 +65,21 @@ internal object AuthenticatedStreamExtractor {
                 msg.contains("confirm you\u2019re not a bot", ignoreCase = true) ||
                 msg.contains("login_required", ignoreCase = true) ||
                 msg.contains("sign in to confirm", ignoreCase = true)
+            ) return true
+            cur = cur.cause
+        }
+        return false
+    }
+
+    /** True when [e] (or any of its causes) looks like an age-restriction error. */
+    fun isAgeRestrictedError(e: Throwable): Boolean {
+        var cur: Throwable? = e
+        while (cur != null) {
+            val name = cur::class.java.simpleName
+            val msg = cur.message.orEmpty()
+            if (name.contains("AgeRestricted", ignoreCase = true) ||
+                msg.contains("verify your age", ignoreCase = true) ||
+                msg.contains("age-restricted", ignoreCase = true)
             ) return true
             cur = cur.cause
         }
@@ -115,11 +129,19 @@ internal object AuthenticatedStreamExtractor {
     }
 
     /**
-     * Tries direct-URL mobile/VR clients first (`ANDROID_VR` -> `IOS` -> `ANDROID`), then
-     * authenticated `TVHTML5` / `WEB` if signed in. Every candidate is verified with a fast
-     * `Range: bytes=0-0` HTTP 200/206 probe so broken/throttled URLs never reach ExoPlayer.
+     * Fallback stream extraction:
+     * - When [preferAuthenticated] is true (bot check / age restriction) and a TV sign-in is active,
+     *   tries signed-in `TVHTML5` (with V8 EJS solver + HTTP 206 warmup probe) FIRST so proxy
+     *   bot checks are skipped immediately, then falls through to `ANDROID_VR` / `IOS` / `ANDROID` / `WEB`.
+     * - Otherwise tries direct-URL clients (`ANDROID_VR` -> `IOS` -> `ANDROID`) first, then `TV` / `WEB`.
+     * Every candidate is verified with a `Range: bytes=0-0` HTTP 200/206 probe so broken/throttled
+     * URLs never reach ExoPlayer.
      */
-    suspend fun extract(videoId: String, account: AccountRepository?): VideoDetails = coroutineScope {
+    suspend fun extract(
+        videoId: String,
+        account: AccountRepository?,
+        preferAuthenticated: Boolean = false,
+    ): VideoDetails = coroutineScope {
         val tvAuth = account?.tvAuth()
         val webAuth = account?.webAuth()
 
@@ -137,50 +159,73 @@ internal object AuthenticatedStreamExtractor {
             }
         }
 
-        val candidates: List<Pair<String, suspend () -> Pair<JsonElement, Boolean>>> = buildList {
-            add("ANDROID_VR" to { fetchAndroidVrPlayer(videoId) to false })
-            add("IOS" to { fetchIosPlayer(videoId) to false })
-            add("ANDROID" to { fetchAndroidPlayer(videoId) to false })
-            if (tvAuth != null) {
-                add("TV" to {
-                    val sts = withContext(Dispatchers.IO) {
-                        runCatching { YoutubeJavaScriptPlayerManager.getSignatureTimestamp(videoId)?.toLong() }.getOrNull()
-                    }
-                    fetchTvPlayer(videoId, tvAuth.token, sts) to true
-                })
+        // Cached TV player script shared if both TV and WEB are attempted.
+        var cachedTvScript: WebViewJsChallengeSolver.TvPlayerScript? = null
+        suspend fun playerScript(): WebViewJsChallengeSolver.TvPlayerScript =
+            cachedTvScript ?: WebViewJsChallengeSolver.fetchTvPlayerScript().also { cachedTvScript = it }
+
+        val tvCandidate: Pair<String, suspend () -> Triple<JsonElement, WebViewJsChallengeSolver.TvPlayerScript?, Boolean>>? =
+            tvAuth?.let { auth ->
+                "TV" to suspend {
+                    val script = playerScript()
+                    Triple(fetchTvPlayer(videoId, auth.token, script.sts), script, true)
+                }
             }
-            if (webAuth != null) {
-                add("WEB" to {
-                    val sts = withContext(Dispatchers.IO) {
-                        runCatching { YoutubeJavaScriptPlayerManager.getSignatureTimestamp(videoId)?.toLong() }.getOrNull()
-                    }
-                    val r = fetchWebPlayer(videoId, webAuth, sts)
+        val webCandidate: Pair<String, suspend () -> Triple<JsonElement, WebViewJsChallengeSolver.TvPlayerScript?, Boolean>>? =
+            webAuth?.let { auth ->
+                "WEB" to suspend {
+                    val script = playerScript()
+                    val r = fetchWebPlayer(videoId, auth, script.sts)
                     if (J.bool(J.at(r, "/responseContext/mainAppWebResponseContext/loggedOut")) == true) {
                         throw IOException("Google browser session expired")
                     }
-                    r to true
-                })
+                    Triple(r, script, true)
+                }
+            }
+        val directCandidates: List<Pair<String, suspend () -> Triple<JsonElement, WebViewJsChallengeSolver.TvPlayerScript?, Boolean>>> = listOf(
+            "ANDROID_VR" to { Triple(fetchAndroidVrPlayer(videoId), null, false) },
+            "IOS" to { Triple(fetchIosPlayer(videoId), null, false) },
+            "ANDROID" to { Triple(fetchAndroidPlayer(videoId), null, false) },
+        )
+
+        val candidates = buildList {
+            if (preferAuthenticated) {
+                tvCandidate?.let { add(it) }
+                addAll(directCandidates)
+                webCandidate?.let { add(it) }
+            } else {
+                addAll(directCandidates)
+                tvCandidate?.let { add(it) }
+                webCandidate?.let { add(it) }
             }
         }
 
         var lastError: Exception? = null
         for ((label, fetch) in candidates) {
             try {
-                val (r, needsJsUnlock) = fetch()
+                val (r, script, warmupProbe) = fetch()
                 ensurePlayable(r, label)
+                val solvedUrls = if (script != null) {
+                    solveFormatUrlsWithEjs(r, script)
+                } else {
+                    null
+                }
                 val details = withContext(Dispatchers.IO) {
                     buildVideoDetails(
                         videoId = videoId,
                         player = r,
                         next = nextDeferred.await(),
                         unlockUrl = { f ->
-                            if (needsJsUnlock) unlockFormatUrlStrict(videoId, f)
-                            else J.str(f["url"])?.takeIf { it.isNotBlank() && !hasNParam(it) }
+                            if (solvedUrls != null) {
+                                solvedUrls[f]
+                            } else {
+                                J.str(f["url"])?.takeIf { it.isNotBlank() && !hasNParam(it) }
+                            }
                         },
                     )
                 }
                 val probeUrl = pickProbeUrl(details) ?: throw IOException("$label returned no playable formats")
-                if (!probePlayableUrl(probeUrl)) {
+                if (!probePlayableUrl(probeUrl, warmupRetries = warmupProbe)) {
                     throw IOException("$label stream URL failed HTTP probe")
                 }
                 return@coroutineScope details
@@ -203,17 +248,93 @@ internal object AuthenticatedStreamExtractor {
         return d.muxedStreams.firstOrNull()?.url ?: d.hlsUrl ?: d.dashUrl
     }
 
-    private suspend fun probePlayableUrl(url: String): Boolean = withContext(Dispatchers.IO) {
-        runCatching {
-            val req = Request.Builder()
-                .url(url)
-                .header("User-Agent", Http.BROWSER_UA)
-                .header("Range", "bytes=0-0")
-                .build()
-            Http.mediaClient.newCall(req).execute().use { resp ->
-                resp.code == 200 || resp.code == 206
+    /**
+     * Probes [url] with `Range: bytes=0-0` to verify HTTP 200/206 before handing to ExoPlayer.
+     * When [warmupRetries] is true (TVHTML5/WEB), polls briefly across YouTube's ~2-3s initial
+     * CDN activation delay (where newly minted TV URLs answer 403 before flipping to 206).
+     */
+    private suspend fun probePlayableUrl(url: String, warmupRetries: Boolean = false): Boolean =
+        withContext(Dispatchers.IO) {
+            val delaysMs = if (warmupRetries) longArrayOf(0L, 1_200L, 1_400L, 1_600L) else longArrayOf(0L)
+            for (waitMs in delaysMs) {
+                if (waitMs > 0L) delay(waitMs)
+                val code = runCatching {
+                    val req = Request.Builder()
+                        .url(url)
+                        .header("User-Agent", Http.BROWSER_UA)
+                        .header("Range", "bytes=0-0")
+                        .build()
+                    Http.mediaClient.newCall(req).execute().use { it.code }
+                }.getOrDefault(-1)
+                if (code == 200 || code == 206) return@withContext true
+                if (!warmupRetries || (code != 403 && code != 503)) return@withContext false
             }
-        }.getOrDefault(false)
+            false
+        }
+
+    internal data class RawFormatChallenge(
+        val format: JsonElement,
+        val baseUrl: String,
+        val nChallenge: String?,
+        val sigChallenge: String?,
+        val sigParam: String,
+    )
+
+    internal fun extractFormatChallenge(format: JsonElement): RawFormatChallenge? {
+        val rawUrl = J.str(format["url"])?.takeIf { it.isNotBlank() }
+        val baseUrl: String
+        val sig: String?
+        val sp: String
+        if (rawUrl != null) {
+            baseUrl = rawUrl
+            sig = null
+            sp = "signature"
+        } else {
+            val cipher = J.str(format["signatureCipher"]) ?: J.str(format["cipher"]) ?: return null
+            val parts = parseQueryParams(cipher)
+            baseUrl = parts["url"]?.takeIf { it.isNotBlank() } ?: return null
+            sig = parts["s"]?.takeIf { it.isNotBlank() } ?: return null
+            sp = parts["sp"]?.takeIf { it.isNotBlank() } ?: "signature"
+        }
+        val n = WebViewJsChallengeSolver.extractQueryParam(baseUrl, "n")?.takeIf { it.isNotBlank() }
+        return RawFormatChallenge(format, baseUrl, n, sig, sp)
+    }
+
+    internal fun applySolvedChallenges(
+        challenges: List<RawFormatChallenge>,
+        solved: WebViewJsChallengeSolver.SolvedChallenges,
+    ): Map<JsonElement, String> {
+        val out = java.util.IdentityHashMap<JsonElement, String>(challenges.size)
+        for (c in challenges) {
+            var url = c.baseUrl
+            if (c.nChallenge != null) {
+                val solvedN = solved.n[c.nChallenge] ?: continue
+                url = WebViewJsChallengeSolver.setQueryParam(url, "n", solvedN) ?: continue
+            }
+            if (c.sigChallenge != null) {
+                val solvedSig = solved.sig[c.sigChallenge] ?: continue
+                url = WebViewJsChallengeSolver.setQueryParam(url, c.sigParam, solvedSig) ?: continue
+            }
+            out[c.format] = url
+        }
+        return out
+    }
+
+    private suspend fun solveFormatUrlsWithEjs(
+        playerResponse: JsonElement,
+        script: WebViewJsChallengeSolver.TvPlayerScript,
+    ): Map<JsonElement, String> {
+        val sd = playerResponse["streamingData"]
+        val allFormats = J.arr(sd["adaptiveFormats"]) + J.arr(sd["formats"])
+        val challenges = allFormats.mapNotNull(::extractFormatChallenge)
+        val nList = challenges.mapNotNull { it.nChallenge }
+        val sigList = challenges.mapNotNull { it.sigChallenge }
+        val solved = if (nList.isEmpty() && sigList.isEmpty()) {
+            WebViewJsChallengeSolver.SolvedChallenges()
+        } else {
+            WebViewJsChallengeSolver.solve(script, nList, sigList)
+        }
+        return applySolvedChallenges(challenges, solved)
     }
 
     private fun ensurePlayable(r: JsonElement, label: String) {
@@ -360,33 +481,6 @@ internal object AuthenticatedStreamExtractor {
         }
 
     internal fun hasNParam(url: String): Boolean = url.contains("&n=") || url.contains("?n=")
-
-    /**
-     * Strictly unlocks `signatureCipher` and `n` throttling parameters.
-     * Unlike a lenient fallback, if a URL contains an `n=` parameter and JS deobfuscation
-     * fails, this returns `null` rather than handing a 403/throttled URL to ExoPlayer.
-     */
-    private fun unlockFormatUrlStrict(videoId: String, format: JsonElement): String? {
-        val rawUrl = J.str(format["url"])?.takeIf { it.isNotBlank() }
-        val signedUrl = if (rawUrl != null) {
-            rawUrl
-        } else {
-            val cipher = J.str(format["signatureCipher"]) ?: J.str(format["cipher"]) ?: return null
-            val parts = parseQueryParams(cipher)
-            val baseUrl = parts["url"]?.takeIf { it.isNotBlank() } ?: return null
-            val s = parts["s"]?.takeIf { it.isNotBlank() } ?: return null
-            val sp = parts["sp"]?.takeIf { it.isNotBlank() } ?: "signature"
-            val deciphered = runCatching {
-                YoutubeJavaScriptPlayerManager.deobfuscateSignature(videoId, s)
-            }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
-            val sep = if ('?' in baseUrl) '&' else '?'
-            "$baseUrl$sep${URLEncoder.encode(sp, "UTF-8")}=${URLEncoder.encode(deciphered, "UTF-8")}"
-        }
-        if (!hasNParam(signedUrl)) return signedUrl
-        return runCatching {
-            YoutubeJavaScriptPlayerManager.getUrlWithThrottlingParameterDeobfuscated(videoId, signedUrl)
-        }.getOrNull()?.takeIf { it.isNotBlank() && it != signedUrl }
-    }
 
     internal fun parseQueryParams(query: String): Map<String, String> {
         val out = LinkedHashMap<String, String>()

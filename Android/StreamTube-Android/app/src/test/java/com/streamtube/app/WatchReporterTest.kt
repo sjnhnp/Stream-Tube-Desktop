@@ -3,6 +3,7 @@ package com.streamtube.app
 import com.streamtube.app.data.account.Tracking
 import com.streamtube.app.data.innertube.AuthenticatedStreamExtractor
 import com.streamtube.app.data.innertube.InnerTube
+import com.streamtube.app.data.innertube.WebViewJsChallengeSolver
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -150,5 +151,45 @@ class WatchReporterTest {
             "https://i.ytimg.com/sb/dQw4w9WgXcQ/storyboard3_L0/M0.jpg?sqp=abc&sigh=rs123",
             details.storyboards[0].urls[0],
         )
+    }
+
+    @Test fun ejsSolverHelpersParsePlayerRequestsResponsesAndRewriteUrls() {
+        assertEquals(
+            "32ecd6ef",
+            WebViewJsChallengeSolver.extractPlayerId("""var scriptUrl = 'https:\/\/www.youtube.com\/s\/player\/32ecd6ef\/www-widgetapi.js';"""),
+        )
+        assertEquals(null, WebViewJsChallengeSolver.extractPlayerId("no player here"))
+        assertEquals(20802L, WebViewJsChallengeSolver.extractSignatureTimestamp("foo={signatureTimestamp:20802,bar:1}"))
+        assertEquals(20803L, WebViewJsChallengeSolver.extractSignatureTimestamp("signatureTimestamp=20803&x=1"))
+
+        val reqJson = WebViewJsChallengeSolver.buildRequestsJson(listOf("n_raw"), listOf("sig_raw"))
+        assertTrue(reqJson.contains(""""type":"n""""))
+        assertTrue(reqJson.contains(""""type":"sig""""))
+
+        val respJson = """
+            {
+              "type": "result",
+              "responses": [
+                {"type": "result", "data": {"n_raw": "n_solved"}},
+                {"type": "result", "data": {"sig_raw": "sig_solved"}}
+              ]
+            }
+        """.trimIndent()
+        val solved = WebViewJsChallengeSolver.parseSolverResponse(respJson, listOf("n_raw"), listOf("sig_raw"))
+        assertEquals("n_solved", solved.n["n_raw"])
+        assertEquals("sig_solved", solved.sig["sig_raw"])
+
+        val formatJson = InnerTube.parse(
+            """{"itag":137,"signatureCipher":"s=sig_raw&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fexpire%3D1%26n%3Dn_raw"}"""
+        )
+        val challenge = AuthenticatedStreamExtractor.extractFormatChallenge(formatJson)!!
+        assertEquals("n_raw", challenge.nChallenge)
+        assertEquals("sig_raw", challenge.sigChallenge)
+        assertEquals("sig", challenge.sigParam)
+
+        val unlocked = AuthenticatedStreamExtractor.applySolvedChallenges(listOf(challenge), solved)[formatJson]!!
+        assertEquals("n_solved", WebViewJsChallengeSolver.extractQueryParam(unlocked, "n"))
+        assertEquals("sig_solved", WebViewJsChallengeSolver.extractQueryParam(unlocked, "sig"))
+        assertEquals("1", WebViewJsChallengeSolver.extractQueryParam(unlocked, "expire"))
     }
 }

@@ -86,6 +86,7 @@ class AppContainer(val context: Context) {
         deArrow.clearCache()
         com.streamtube.app.data.innertube.EndScreen.clearCache()
         com.streamtube.app.ui.screens.watch.clearStoryboardCache()
+        scope.launch { com.streamtube.app.data.innertube.WebViewJsChallengeSolver.releaseWebView() }
     }
     val downloads = DownloadRepository(context, db, settings)
     val engagement = com.streamtube.app.data.Engagement(this)
@@ -93,6 +94,7 @@ class AppContainer(val context: Context) {
     val updater = com.streamtube.app.data.update.AppUpdater(context, scope, settings)
 
     init {
+        com.streamtube.app.data.innertube.WebViewJsChallengeSolver.init(context)
         scope.launch {
             var initialized = false
             settings.settings.map { listOf(it.ipv4Only, it.proxyType, it.proxyHost, it.proxyPort) }
