@@ -144,8 +144,9 @@ fn resolve_once(video_id: &str) -> Result<StreamInfo> {
     with_sign_in_fallback(video_id, res)
 }
 
-/// Signed-in WEB `/player` lookup for live streams when TV sign-in omits `hlsManifestUrl`
-/// and anonymous `visionOS`/`iOS` are blocked by an IP bot check.
+/// Signed-in WEB `/player` lookup for live streams and post-live DVR recordings
+/// when TV sign-in omits `hlsManifestUrl` and anonymous `visionOS`/`iOS` are
+/// blocked by an IP bot check (or `yt-dlp` only yields `http_dash_segments`).
 fn web_live(video_id: &str) -> Result<StreamInfo> {
     if !crate::api::web::connected() {
         return Err(anyhow!("browser sign-in not connected"));
@@ -169,9 +170,21 @@ fn web_live(video_id: &str) -> Result<StreamInfo> {
         return Err(err);
     }
     let mut info = parse_player(&r);
-    if !info.is_live || info.hls_url.is_none() {
-        return Err(anyhow!("Web (signed in): no live HLS manifest"));
+    let hls = info.hls_url.clone().ok_or_else(|| anyhow!("Web (signed in): no HLS manifest"))?;
+    // Populate HLS quality variants and audio renditions (supports both live and post_live DVR).
+    info.audio.clear();
+    info.muxed.clear();
+    let (video, audio, hls_orig_lang) = match hls_variants(video_id, &hls, !info.is_live) {
+        Ok(v) => v,
+        Err(e) if e.to_string().starts_with("HLS audio") => return Err(anyhow!("Web (signed in): {e}")),
+        Err(_) => Default::default(),
+    };
+    info.video = video;
+    info.audio = audio;
+    if info.original_language.is_none() {
+        info.original_language = hls_orig_lang;
     }
+    info.hls_only = true;
     info.source = "web-live";
     Ok(info)
 }
@@ -1505,6 +1518,11 @@ fn ytdlp_inventory(video_id: &str, out: &std::process::Output) -> Result<StreamI
     if info.video.is_empty() && info.muxed.is_empty() && info.audio.is_empty() && info.hls_url.is_none() {
         if let Some(reason) = ytdlp_empty_reason(&stderr) {
             return Err(anyhow!("{reason}"));
+        }
+        if s(&v, "/live_status").as_deref() == Some("post_live") {
+            return Err(anyhow!(
+                "This livestream just ended and YouTube is still processing it (only DASH segments are available right now). Connect a browser session in Settings or try again shortly."
+            ));
         }
         return Err(anyhow!("No playable stream found"));
     }
