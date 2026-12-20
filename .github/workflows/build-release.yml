@@ -4,8 +4,9 @@ name: Build & Release
 # 运行时可自由选择：
 #   - all           : （默认）Windows x64/arm64 + macOS arm64/x64 + Android APK 五端并行，合并发进同一个 Latest Release
 #   - windows-all   : Windows x64 + 原生 arm64 双架构并行
-#   - windows-x64   : 仅 Windows amd64 / x64
-#   - windows-arm64 : 仅 Windows arm64 原生（windows-11-arm）
+#   - windows-x64         : 仅 Windows amd64 / x64
+#   - windows-x64-android : Windows x64 + Android APK 双端并行
+#   - windows-arm64       : 仅 Windows arm64 原生（windows-11-arm）
 #   - macos-all     : macOS Apple Silicon (arm64) + Intel (x64) 双架构并行
 #   - macos-arm64   : 仅 macOS Apple Silicon (arm64, macos-15)
 #   - macos-x64     : 仅 macOS Intel (x64, macos-15-intel)
@@ -23,6 +24,7 @@ on:
           - all
           - windows-all
           - windows-x64
+          - windows-x64-android
           - windows-arm64
           - macos-all
           - macos-arm64

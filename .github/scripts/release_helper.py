@@ -298,6 +298,8 @@ def cmd_prepare(args: argparse.Namespace) -> None:
 
     if target == "windows-x64":
         win_arches, mac_arches, build_android = ["x64"], [], False
+    elif target == "windows-x64-android":
+        win_arches, mac_arches, build_android = ["x64"], [], True
     elif target == "windows-arm64":
         win_arches, mac_arches, build_android = ["arm64"], [], False
     elif target == "windows-all":
