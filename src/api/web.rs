@@ -24,7 +24,10 @@ use std::time::{Duration, Instant};
 /// calls prefer `reporting::web_client_version()`.
 pub(super) const WEB_VERSION: &str = "2.20261125.00.00";
 const ORIGIN: &str = "https://www.youtube.com";
-const SIGN_IN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26next%3Dhttps%253A%252F%252Fwww.youtube.com%252F";
+// Start on www.youtube.com/signin so YouTube sets its required pre-login cookies
+// (__Secure-YNID, YSC, VISITOR_INFO1_LIVE) before redirecting to Google ServiceLogin,
+// avoiding the red youtube.com/oops error page in a fresh browser profile.
+const SIGN_IN_URL: &str = "https://www.youtube.com/signin";
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 struct Session {
