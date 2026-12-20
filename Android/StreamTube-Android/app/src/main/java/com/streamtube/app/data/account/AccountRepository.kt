@@ -199,6 +199,13 @@ class AccountRepository(private val store: SecureStore) {
         return account
     }
 
+    /** Parses a Netscape cookies.txt (or Cookie header text) and connects with its youtube.com cookies. */
+    suspend fun importCookiesTxt(text: String): AccountInfo {
+        val cookies = parseCookiesTxt(text)
+        if (cookies.isEmpty()) throw IOException("No youtube.com cookies found in that file.")
+        return connectWeb(cookies, null)
+    }
+
     private suspend fun fetchAccountHeader(cookies: Map<String, String>, pageId: String?): kotlinx.serialization.json.JsonElement? {
         val auth = InnerTubeAuth.Cookies(cookies, pageId)
         val r = InnerTube.call("account/account_menu", InnerTube.Client.WEB, auth) {}
@@ -388,6 +395,42 @@ class AccountRepository(private val store: SecureStore) {
         fun hasLogin(c: Map<String, String>) =
             (c.containsKey("SAPISID") || c.containsKey("__Secure-1PAPISID") || c.containsKey("__Secure-3PAPISID")) &&
                 (c.containsKey("SID") || c.containsKey("__Secure-1PSID") || c.containsKey("__Secure-3PSID"))
+
+        /**
+         * Reads a Netscape-format cookies.txt (as exported by "Get cookies.txt LOCALLY" or yt-dlp)
+         * and extracts youtube.com cookies; falls back to a raw `Cookie:` header string if present.
+         */
+        internal fun parseCookiesTxt(text: String): Map<String, String> {
+            val out = LinkedHashMap<String, String>()
+            for (rawLine in text.lineSequence()) {
+                val line = rawLine.removePrefix("#HttpOnly_")
+                if (line.startsWith('#') || line.isBlank()) continue
+                val fields = line.split('\t')
+                if (fields.size < 7) continue
+                val domain = fields[0].trim().trimStart('.').lowercase()
+                if (domain == "youtube.com" || domain.endsWith(".youtube.com")) {
+                    val name = fields[5].trim()
+                    val value = fields[6].trimEnd('\r')
+                    if (name.isNotEmpty()) out[name] = value
+                }
+            }
+            if (out.isNotEmpty()) return out
+            // Fallback: accept a single-line Cookie header (e.g. `SAPISID=...; SID=...; LOGIN_INFO=...`).
+            val header = text.trim().removePrefix("Cookie:").removePrefix("cookie:").trim()
+            if (header.contains('=') && header.contains(';')) {
+                val parsed = LinkedHashMap<String, String>()
+                for (part in header.split(';')) {
+                    val i = part.indexOf('=')
+                    if (i > 0) {
+                        val k = part.substring(0, i).trim()
+                        val v = part.substring(i + 1).trim()
+                        if (k.isNotEmpty() && !k.contains('\n') && !k.contains('\r')) parsed[k] = v
+                    }
+                }
+                if (hasLogin(parsed)) return parsed
+            }
+            return emptyMap()
+        }
 
         /** The queries of a suggestqueries answer: `["", [["query", 0, …], …], …]`, possibly behind a JSONP wrapper. */
         internal fun parseSuggestions(text: String): List<String> {

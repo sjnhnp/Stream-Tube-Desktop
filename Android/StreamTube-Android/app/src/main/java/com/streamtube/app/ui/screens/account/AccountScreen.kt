@@ -3,6 +3,8 @@ package com.streamtube.app.ui.screens.account
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -35,6 +37,7 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Tv
+import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -81,12 +84,35 @@ import kotlinx.coroutines.launch
 fun AccountScreen(onWebSignIn: () -> Unit) {
     val c = LocalContainer.current
     val actions = LocalActions.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val web by c.account.web.collectAsState()
     val tv by c.account.tv.collectAsState()
     var code by remember { mutableStateOf<DeviceCode?>(null) }
     var busy by remember { mutableStateOf(false) }
+    var importingCookies by remember { mutableStateOf(false) }
     var confirmSignOut by remember { mutableStateOf(false) }
+
+    val importCookiesLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null || importingCookies) return@rememberLauncherForActivityResult
+        importingCookies = true
+        scope.launch {
+            runCatching {
+                val text = readCookiesFileText(context, uri)
+                c.account.importCookiesTxt(text)
+            }.fold(
+                onSuccess = { acc -> actions.toast("Connected as ${acc.name}") },
+                onFailure = { e -> actions.toast(describe(e)) },
+            )
+            importingCookies = false
+        }
+    }
+
+    fun pickCookiesFile() {
+        if (!importingCookies) {
+            importCookiesLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
+        }
+    }
 
     fun startCode() {
         if (busy) return
@@ -113,13 +139,14 @@ fun AccountScreen(onWebSignIn: () -> Unit) {
                     }
                     1 -> SignedIn(
                         web, tv,
-                        onWebSignIn = onWebSignIn, onCode = ::startCode, busy = busy,
+                        onWebSignIn = onWebSignIn, onImportCookies = ::pickCookiesFile, importingCookies = importingCookies,
+                        onCode = ::startCode, busy = busy,
                         onImport = { scope.launch { if (c.accountSync.sync() == null) actions.toast("Not signed in") } },
                         onDisconnectWeb = { scope.launch { c.account.disconnectWeb(); actions.toast("Google session removed") } },
                         onSignOutTv = { scope.launch { c.account.signOutTv(); actions.toast("Signed out") } },
                         onSignOutAll = { confirmSignOut = true },
                     )
-                    else -> SignedOut(onWebSignIn, ::startCode, busy)
+                    else -> SignedOut(onWebSignIn, ::startCode, ::pickCookiesFile, busy, importingCookies)
                 }
             }
         }
@@ -141,7 +168,7 @@ fun AccountScreen(onWebSignIn: () -> Unit) {
 }
 
 @Composable
-private fun SignedOut(onWebSignIn: () -> Unit, onCode: () -> Unit, busy: Boolean) {
+private fun SignedOut(onWebSignIn: () -> Unit, onCode: () -> Unit, onImportCookies: () -> Unit, busy: Boolean, importingCookies: Boolean) {
     Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Spacer(Modifier.height(24.dp))
         Box(Modifier.size(88.dp).clip(CircleShape).background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)), contentAlignment = Alignment.Center) {
@@ -163,7 +190,12 @@ private fun SignedOut(onWebSignIn: () -> Unit, onCode: () -> Unit, busy: Boolean
             if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(Icons.Outlined.Tv, null, Modifier.size(20.dp))
             Spacer(Modifier.width(10.dp)); Text("Sign in with a code")
         }
-        Spacer(Modifier.height(28.dp))
+        Spacer(Modifier.height(8.dp))
+        TextButton(onClick = onImportCookies, enabled = !importingCookies) {
+            if (importingCookies) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp) else Icon(Icons.Outlined.UploadFile, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp)); Text("Import cookies.txt")
+        }
+        Spacer(Modifier.height(20.dp))
         PrivacyNote()
     }
 }
@@ -260,7 +292,8 @@ private fun copy(context: Context, text: String) {
 
 @Composable
 private fun SignedIn(
-    web: AccountInfo?, tv: AccountInfo?, onWebSignIn: () -> Unit, onCode: () -> Unit, busy: Boolean,
+    web: AccountInfo?, tv: AccountInfo?, onWebSignIn: () -> Unit, onImportCookies: () -> Unit, importingCookies: Boolean,
+    onCode: () -> Unit, busy: Boolean,
     onImport: () -> Unit, onDisconnectWeb: () -> Unit, onSignOutTv: () -> Unit, onSignOutAll: () -> Unit,
 ) {
     val main = web ?: tv ?: return
@@ -276,9 +309,16 @@ private fun SignedIn(
         Spacer(Modifier.height(20.dp))
         SessionRow(
             Icons.Outlined.Language, "Google session",
-            if (web != null) "Connected · comments, replies and comment likes" else "Needed to comment and reply",
+            if (web != null) "Connected · comments, replies and live playback" else "Needed for comments and live streams on restricted proxies",
             action = if (web != null) "Remove" else "Sign in", onAction = if (web != null) onDisconnectWeb else onWebSignIn,
         )
+        if (web == null) {
+            SessionRow(
+                Icons.Outlined.UploadFile, "Import cookies.txt",
+                "Use a browser-exported Netscape cookies.txt if Google sign-in hits /oops",
+                action = if (importingCookies) "…" else "Import", onAction = onImportCookies,
+            )
+        }
         SessionRow(
             Icons.Outlined.Tv, "TV sign-in",
             if (tv != null) "Connected · likes, subscriptions and your home feed" else "Optional · used for your home feed and likes",

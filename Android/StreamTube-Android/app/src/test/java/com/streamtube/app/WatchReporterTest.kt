@@ -346,5 +346,41 @@ class WatchReporterTest {
         )
         assertTrue(withLoginInfo.containsKey("LOGIN_INFO"))
         assertTrue(com.streamtube.app.data.account.AccountRepository.hasLogin(withLoginInfo))
+
+        assertTrue(com.streamtube.app.ui.screens.account.isYouTubeOopsUrl("https://m.youtube.com/oops"))
+        assertTrue(com.streamtube.app.ui.screens.account.isYouTubeOopsUrl("https://www.youtube.com/oops?err=1"))
+        assertFalse(com.streamtube.app.ui.screens.account.isYouTubeOopsUrl("https://m.youtube.com/"))
+        assertFalse(com.streamtube.app.ui.screens.account.isYouTubeOopsUrl("https://evil.com/oops"))
+
+        val cleanedUa = com.streamtube.app.ui.screens.account.cleanWebViewUserAgent(
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8 Pro; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/135.0.0.0 Mobile Safari/537.36"
+        )
+        assertFalse(cleanedUa.contains("; wv"))
+        assertFalse(cleanedUa.contains("Version/4.0"))
+        assertTrue(cleanedUa.contains("Chrome/135.0.0.0 Mobile Safari/537.36"))
+    }
+
+    @Test fun parseCookiesTxtSupportsNetscapeHttpOnlyAndHeaderFallback() {
+        val netscape = """
+            # Netscape HTTP Cookie File
+            .google.com	TRUE	/	TRUE	2147483647	SID	google_sid
+            .youtube.com	TRUE	/	TRUE	2147483647	SAPISID	yt_sapisid
+            #HttpOnly_.youtube.com	TRUE	/	TRUE	2147483647	__Secure-3PSID	yt_3psid
+            www.youtube.com	FALSE	/	TRUE	2147483647	LOGIN_INFO	yt_login
+        """.trimIndent()
+        val parsed = com.streamtube.app.data.account.AccountRepository.parseCookiesTxt(netscape)
+        assertEquals("yt_sapisid", parsed["SAPISID"])
+        assertEquals("yt_3psid", parsed["__Secure-3PSID"])
+        assertEquals("yt_login", parsed["LOGIN_INFO"])
+        assertFalse(parsed.containsKey("SID"))
+        assertTrue(com.streamtube.app.data.account.AccountRepository.hasLogin(parsed))
+
+        val headerOnly = "Cookie: SAPISID=h_sapi; SID=h_sid; LOGIN_INFO=h_info"
+        val parsedHeader = com.streamtube.app.data.account.AccountRepository.parseCookiesTxt(headerOnly)
+        assertEquals("h_sapi", parsedHeader["SAPISID"])
+        assertEquals("h_sid", parsedHeader["SID"])
+        assertTrue(com.streamtube.app.data.account.AccountRepository.hasLogin(parsedHeader))
+
+        assertTrue(com.streamtube.app.data.account.AccountRepository.parseCookiesTxt("# empty\nnot valid").isEmpty())
     }
 }

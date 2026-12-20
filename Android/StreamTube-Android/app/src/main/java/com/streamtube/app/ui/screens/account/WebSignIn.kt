@@ -15,6 +15,8 @@ import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -41,6 +43,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -56,7 +59,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.streamtube.app.data.account.AccountRepository
 import com.streamtube.app.ui.LocalContainer
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.IOException
+import java.net.URI
 
 /** Pages the sign-in may show. Everything else opens in the user's browser instead. */
 internal fun isSignInHost(url: Uri?): Boolean {
@@ -78,10 +85,46 @@ internal fun isYouTubeLandingUrl(url: String?): Boolean {
     return !path.startsWith("/signin") && !path.startsWith("/accounts/") && !path.startsWith("/oops")
 }
 
+/** True when the WebView landed on YouTube's red `/oops` sign-in error page. */
+internal fun isYouTubeOopsUrl(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val uri = runCatching { URI(url) }.getOrNull() ?: return false
+    val host = uri.host?.lowercase().orEmpty()
+    if (host != "youtube.com" && host != "www.youtube.com" && host != "m.youtube.com") return false
+    return uri.path.orEmpty().lowercase().startsWith("/oops")
+}
+
+/** Strips Android WebView markers (`; wv` and `Version/4.0`) so Google/YouTube treat it as Chrome Mobile. */
+internal fun cleanWebViewUserAgent(ua: String): String =
+    ua.replace("; wv", "")
+        .replace(Regex("""\s+Version/\d+(?:\.\d+)*"""), "")
+        .trim()
+
 // Start on m.youtube.com/signin rather than jumping straight to accounts.google.com/ServiceLogin?app=desktop:
 // YouTube sets its required pre-login cookies (__Secure-YNID, YSC, VISITOR_INFO1_LIVE) and redirects with
 // ltmpl=mobile&app=m&noapp=1, avoiding the red "There was an issue signing you into YouTube" (/oops) page.
 private const val SIGN_IN_URL = "https://m.youtube.com/signin"
+// Official YouTube recovery URL when /signin?action_handle_signin=true hits /oops (e.g. Brand Account channel conflict).
+private const val OOPS_RECOVERY_URL =
+    "https://www.youtube.com/signin?action_handle_signin=true&skip_identity_prompt=False&next=/channel_switcher"
+
+private const val MAX_COOKIES_TXT_BYTES = 2 * 1024 * 1024
+
+internal suspend fun readCookiesFileText(context: Context, uri: Uri): String = withContext(Dispatchers.IO) {
+    context.contentResolver.openInputStream(uri)?.use { stream ->
+        val buf = java.io.ByteArrayOutputStream()
+        val chunk = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = stream.read(chunk)
+            if (n <= 0) break
+            total += n
+            if (total > MAX_COOKIES_TXT_BYTES) throw IOException("cookies.txt file is too large (max 2 MB)")
+            buf.write(chunk, 0, n)
+        }
+        buf.toString(Charsets.UTF_8.name())
+    } ?: throw IOException("Couldn't read that file")
+}
 
 private fun Context.activity(): Activity? = when (this) {
     is Activity -> this
@@ -134,7 +177,31 @@ fun WebSignInScreen(onDone: (String?) -> Unit) {
     var currentUrl by remember { mutableStateOf(SIGN_IN_URL) }
     var finishing by remember { mutableStateOf(false) }
     var connectError by remember { mutableStateOf<String?>(null) }
+    var hitOops by remember { mutableStateOf(false) }
+    var triedOopsRecovery by remember { mutableStateOf(false) }
     var webView by remember { mutableStateOf<WebView?>(null) }
+
+    val importCookiesLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null || finishing) return@rememberLauncherForActivityResult
+        finishing = true
+        connectError = null
+        c.scope.launch {
+            val result = runCatching {
+                val text = readCookiesFileText(context, uri)
+                c.account.importCookiesTxt(text)
+            }
+            result.fold(
+                onSuccess = { acc ->
+                    wipeWebViewData(webView)
+                    onDone("Connected as ${acc.name}")
+                },
+                onFailure = { err ->
+                    finishing = false
+                    connectError = err.message ?: "Couldn't import cookies.txt"
+                },
+            )
+        }
+    }
 
     // Keep the password page out of screenshots and the recent-apps preview.
     DisposableEffect(Unit) {
@@ -221,15 +288,35 @@ fun WebSignInScreen(onDone: (String?) -> Unit) {
             }
         }
         connectError?.let { msg ->
-            Text(
-                msg,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onErrorContainer,
-                modifier = Modifier
+            Column(
+                Modifier
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.errorContainer)
                     .padding(horizontal = 16.dp, vertical = 8.dp),
-            )
+            ) {
+                Text(
+                    msg,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+                if (hitOops && !finishing) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = {
+                            hitOops = false
+                            triedOopsRecovery = false
+                            connectError = null
+                            webView?.let { w ->
+                                CookieManager.getInstance().removeAllCookies {
+                                    w.post { w.loadUrl(SIGN_IN_URL) }
+                                }
+                            }
+                        }) { Text("Retry") }
+                        TextButton(onClick = {
+                            importCookiesLauncher.launch(arrayOf("text/*", "application/octet-stream", "*/*"))
+                        }) { Text("Import cookies.txt") }
+                    }
+                }
+            }
         }
         AnimatedVisibility(progress in 0.01f..0.99f, enter = fadeIn(), exit = fadeOut()) {
             LinearProgressIndicator(progress = { progress }, Modifier.fillMaxWidth())
@@ -241,15 +328,19 @@ fun WebSignInScreen(onDone: (String?) -> Unit) {
                         settings.apply {
                             javaScriptEnabled = true
                             domStorageEnabled = true
+                            @Suppress("DEPRECATION")
+                            databaseEnabled = true
+                            useWideViewPort = true
+                            loadWithOverviewMode = true
                             allowFileAccess = false
                             allowContentAccess = false
                             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                             setSupportMultipleWindows(false)
                             javaScriptCanOpenWindowsAutomatically = false
                             setGeolocationEnabled(false)
-                            // Google turns embedded browsers away by their "wv" marker; the page is
-                            // otherwise the same Chrome engine.
-                            userAgentString = userAgentString.replace("; wv", "")
+                            // Google turns embedded browsers away by their "; wv" and "Version/4.0" markers;
+                            // the engine itself is Chrome.
+                            userAgentString = cleanWebViewUserAgent(userAgentString)
                         }
                         CookieManager.getInstance().setAcceptCookie(true)
                         // Google sets youtube.com auth cookies across domains during ServiceLogin;
@@ -275,7 +366,23 @@ fun WebSignInScreen(onDone: (String?) -> Unit) {
                             override fun onPageFinished(view: WebView, url: String?) {
                                 if (url != null) currentUrl = url
                                 host = Uri.parse(url).host.orEmpty()
+                                if (isYouTubeOopsUrl(url)) {
+                                    if (!triedOopsRecovery) {
+                                        triedOopsRecovery = true
+                                        view.post { view.loadUrl(OOPS_RECOVERY_URL) }
+                                        return
+                                    }
+                                    hitOops = true
+                                    val googleCookies = parseCookies(CookieManager.getInstance().getCookie("https://accounts.google.com"))
+                                    connectError = if (AccountRepository.hasLogin(googleCookies)) {
+                                        "Google sign-in succeeded, but YouTube returned /oops. Ensure google.com and youtube.com use the same clean proxy node (or Global mode), or import cookies.txt."
+                                    } else {
+                                        "YouTube returned /oops. Switch to a clean proxy node (same node for Google & YouTube) and retry, or import cookies.txt."
+                                    }
+                                    return
+                                }
                                 if (isYouTubeLandingUrl(url)) {
+                                    hitOops = false
                                     capture(view, manual = false)
                                     // Retry shortly in case CookieManager finishes persisting or SPA JS sets cookies late.
                                     view.postDelayed({
