@@ -310,6 +310,27 @@ fn solved_cache() -> &'static SolvedCache {
     C.get_or_init(Default::default)
 }
 
+/// Wraps `lib` and `core` so both pre-0.9.0 Rollup bundles and 0.9.0+ esbuild bundles
+/// (which wrap `lib` under `lib.lib`, call `require("meriyah"|"astring")`, and export
+/// `jsc.default`) work across Node.js, Deno, and embedded QuickJS.
+fn build_program(lib_js: &str, core_js: &str, data_json: &str) -> String {
+    format!(
+        "{lib_js}\n\
+         Object.assign(globalThis, lib);\n\
+         if (lib && !lib.meriyah && lib.lib) {{ Object.assign(globalThis, lib.lib); }}\n\
+         var __st_req = typeof require === \"function\" ? require : undefined;\n\
+         var require = function(m) {{\n\
+           if (lib && typeof lib === \"object\" && Object.prototype.hasOwnProperty.call(lib, m)) return lib[m];\n\
+           if (Object.prototype.hasOwnProperty.call(globalThis, m)) return globalThis[m];\n\
+           if (__st_req) return __st_req(m);\n\
+           throw new Error(\"Cannot find module \" + m);\n\
+         }};\n\
+         {core_js}\n\
+         var __st_jsc = typeof jsc === \"function\" ? jsc : jsc.default;\n\
+         console.log(JSON.stringify(__st_jsc({data_json})));\n"
+    )
+}
+
 /// Solves `n` and signature challenges against the given player. Results are
 /// cached per player, so a video whose challenges were seen before costs no
 /// process start.
@@ -362,12 +383,7 @@ pub fn solve(player: &Player, n: &[String], sig: &[String]) -> Result<Solved> {
         requests.push(json!({ "type": "sig", "challenges": todo_sig }));
     }
     let data = json!({ "type": "player", "player": player.js, "requests": requests, "output_preprocessed": false });
-    let program = format!(
-        "{}\nObject.assign(globalThis, lib);\n{}\nconsole.log(JSON.stringify(jsc({})));\n",
-        scripts.0,
-        scripts.1,
-        serde_json::to_string(&data)?
-    );
+    let program = build_program(&scripts.0, &scripts.1, &serde_json::to_string(&data)?);
     let t = Instant::now();
     let stdout = run(&rt, program)?;
     let v: Value = serde_json::from_str(stdout.trim()).context("solver output is not JSON")?;
@@ -532,6 +548,15 @@ mod tests {
     }
 
     #[test]
+    fn embedded_engine_runs_ejs_090_style_bundle() {
+        let fake_lib = "var lib = { lib: { meriyah: { parse: function(s) { return s + ':p'; } }, astring: { generate: function(s) { return s + ':g'; } } } };";
+        let fake_core = "var jsc = { default: function(d) { return { ok: true, m: require('meriyah').parse(d.x), a: require('astring').generate(d.x) }; } };";
+        let prog = build_program(fake_lib, fake_core, r#"{"x":"v"}"#);
+        let out = run_embedded(prog).unwrap();
+        assert_eq!(out.trim(), r#"{"ok":true,"m":"v:p","a":"v:g"}"#);
+    }
+
+    #[test]
     #[ignore = "needs network"]
     fn solves_live_challenges() {
         let p = player().unwrap();
@@ -548,7 +573,7 @@ mod tests {
         let p = player().unwrap();
         let scripts = scripts().unwrap();
         let data = json!({ "type": "player", "player": p.js, "requests": [{ "type": "n", "challenges": ["Ah-_xXRqTGCumKp9a"] }], "output_preprocessed": false });
-        let program = format!("{}\nObject.assign(globalThis, lib);\n{}\nconsole.log(JSON.stringify(jsc({})));\n", scripts.0, scripts.1, data);
+        let program = build_program(&scripts.0, &scripts.1, &data.to_string());
         let t = Instant::now();
         let out = run_embedded(program).unwrap();
         println!("{out} in {:?}", t.elapsed());
