@@ -324,4 +324,17 @@ class WatchReporterTest {
         )
         assertEquals("qn_ok", WebViewJsChallengeSolver.extractQueryParam(hlsSolved!!, "n"))
     }
+
+    @Test fun webSignInMergesSubdomainCookiesAndAccepts1PCookies() {
+        val merged = com.streamtube.app.ui.screens.account.mergeCookieHeaders(
+            "SID=root_sid; __Secure-1PAPISID=p1",
+            "__Secure-1PSID=m_sid",
+            "SID=www_sid; PREF=1",
+        )
+        assertEquals("www_sid", merged["SID"])
+        assertEquals("p1", merged["__Secure-1PAPISID"])
+        assertEquals("m_sid", merged["__Secure-1PSID"])
+        assertTrue(com.streamtube.app.data.account.AccountRepository.hasLogin(merged))
+        assertFalse(com.streamtube.app.data.account.AccountRepository.hasLogin(mapOf("PREF" to "1")))
+    }
 }

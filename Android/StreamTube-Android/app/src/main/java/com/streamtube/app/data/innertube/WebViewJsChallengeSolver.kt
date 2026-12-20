@@ -364,7 +364,15 @@ internal object WebViewJsChallengeSolver {
             if (!window.__stJsc) {
               var libCode = AndroidEjs.getLibJs();
               var coreCode = AndroidEjs.getCoreJs();
-              window.__stJsc = (new Function(libCode + "\nObject.assign(globalThis, lib);\n" + coreCode + "\nreturn jsc;"))();
+              window.__stJsc = (new Function(
+                libCode +
+                "\nObject.assign(globalThis, lib);\n" +
+                "if (lib && !lib.meriyah && lib.lib) { Object.assign(globalThis, lib.lib); }\n" +
+                "var __st_req = typeof require === 'function' ? require : undefined;\n" +
+                "var require = function(m) { if (lib && typeof lib === 'object' && Object.prototype.hasOwnProperty.call(lib, m)) return lib[m]; if (Object.prototype.hasOwnProperty.call(globalThis, m)) return globalThis[m]; if (__st_req) return __st_req(m); throw new Error('Cannot find module ' + m); };\n" +
+                coreCode +
+                "\nreturn typeof jsc === 'function' ? jsc : jsc.default;"
+              ))();
             }
             var pid = AndroidEjs.getPlayerId();
             var reqs = JSON.parse(AndroidEjs.getRequestsJson());

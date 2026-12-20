@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.CircularProgressIndicator
@@ -46,7 +47,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -90,6 +90,23 @@ internal fun parseCookies(header: String?): Map<String, String> =
         if (i <= 0) null else part.substring(0, i).trim() to part.substring(i + 1).trim()
     }.toMap()
 
+/** Merges cookie headers from YouTube subdomains; later entries win on duplicate keys. */
+internal fun mergeCookieHeaders(vararg headers: String?): Map<String, String> {
+    val out = LinkedHashMap<String, String>()
+    for (h in headers) out.putAll(parseCookies(h))
+    return out
+}
+
+internal fun readYouTubeCookies(): Map<String, String> {
+    val cm = CookieManager.getInstance()
+    runCatching { cm.flush() }
+    return mergeCookieHeaders(
+        cm.getCookie("https://youtube.com"),
+        cm.getCookie("https://m.youtube.com"),
+        cm.getCookie("https://www.youtube.com"),
+    )
+}
+
 /**
  * Google's sign-in page in a WebView, for the browser session (comments). Once YouTube shows the
  * signed-in page, its cookies are handed to [AccountRepository.connectWeb] and the WebView's own
@@ -100,7 +117,6 @@ internal fun parseCookies(header: String?): Map<String, String> =
 fun WebSignInScreen(onDone: (String?) -> Unit) {
     val c = LocalContainer.current
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     var progress by remember { mutableFloatStateOf(0f) }
     var host by remember { mutableStateOf("accounts.google.com") }
     var finishing by remember { mutableStateOf(false) }
@@ -121,17 +137,20 @@ fun WebSignInScreen(onDone: (String?) -> Unit) {
         if (w != null && w.canGoBack() && !finishing) w.goBack() else onDone(null)
     }
 
-    fun capture(view: WebView) {
+    fun capture(view: WebView, reportMissing: Boolean = false) {
         if (finishing) return
-        val cookies = parseCookies(CookieManager.getInstance().getCookie("https://www.youtube.com"))
-        if (!AccountRepository.hasLogin(cookies)) return
+        val cookies = readYouTubeCookies()
+        if (!AccountRepository.hasLogin(cookies)) {
+            if (reportMissing) onDone("Couldn't find a signed-in YouTube session yet. Please finish signing in first.")
+            return
+        }
         finishing = true
         // The page's own session id, for brand accounts (as the desktop app reads it).
         view.evaluateJavascript(
             "(function(){try{return (window.ytcfg&&ytcfg.get('LOGGED_IN')===true)?(ytcfg.get('DELEGATED_SESSION_ID')||''):''}catch(e){return ''}})()",
         ) { raw ->
             val pageId = raw?.trim('"')?.takeIf { it.isNotEmpty() && it.length <= 32 && it.all(Char::isDigit) }
-            scope.launch {
+            c.scope.launch {
                 val result = runCatching { c.account.connectWeb(cookies, pageId) }
                 wipeWebViewData(view)
                 onDone(result.fold({ "Connected as ${it.name}" }, { it.message ?: "Couldn't connect" }))
@@ -139,9 +158,18 @@ fun WebSignInScreen(onDone: (String?) -> Unit) {
         }
     }
 
+    fun isYouTubeHost(h: String): Boolean = h == "youtube.com" || h.endsWith(".youtube.com")
+
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).statusBarsPadding()) {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { onDone(null) }) { Icon(Icons.Filled.Close, "Cancel") }
+            IconButton(onClick = {
+                val w = webView
+                if (w != null && !finishing && AccountRepository.hasLogin(readYouTubeCookies())) {
+                    capture(w)
+                } else {
+                    onDone(null)
+                }
+            }) { Icon(Icons.Filled.Close, "Cancel") }
             Column(Modifier.weight(1f)) {
                 Text("Sign in to YouTube", style = MaterialTheme.typography.titleMedium, maxLines = 1)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -149,7 +177,13 @@ fun WebSignInScreen(onDone: (String?) -> Unit) {
                     Text(host, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            Spacer(Modifier.width(12.dp))
+            if (!finishing && isYouTubeHost(host)) {
+                IconButton(onClick = { webView?.let { capture(it, reportMissing = true) } }) {
+                    Icon(Icons.Filled.Check, "Finish sign-in")
+                }
+            } else {
+                Spacer(Modifier.width(12.dp))
+            }
         }
         AnimatedVisibility(progress in 0.01f..0.99f, enter = fadeIn(), exit = fadeOut()) {
             LinearProgressIndicator(progress = { progress }, Modifier.fillMaxWidth())
@@ -173,7 +207,9 @@ fun WebSignInScreen(onDone: (String?) -> Unit) {
                             userAgentString = userAgentString.replace("; wv", "")
                         }
                         CookieManager.getInstance().setAcceptCookie(true)
-                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
+                        // Google sets youtube.com auth cookies across domains during ServiceLogin;
+                        // all WebView storage is wiped immediately on exit.
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                         webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                                 val url = request.url
@@ -191,7 +227,20 @@ fun WebSignInScreen(onDone: (String?) -> Unit) {
 
                             override fun onPageFinished(view: WebView, url: String?) {
                                 val h = Uri.parse(url).host.orEmpty()
-                                if (h == "youtube.com" || h.endsWith(".youtube.com")) capture(view)
+                                host = h
+                                if (isYouTubeHost(h)) {
+                                    capture(view)
+                                    // Retry shortly in case CookieManager finishes persisting or SPA JS sets cookies late.
+                                    view.postDelayed({
+                                        if (!finishing && view.isAttachedToWindow) capture(view)
+                                    }, 1_200L)
+                                }
+                            }
+
+                            override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+                                val h = Uri.parse(url).host.orEmpty()
+                                host = h
+                                if (isYouTubeHost(h)) capture(view)
                             }
                         }
                         webChromeClient = object : android.webkit.WebChromeClient() {

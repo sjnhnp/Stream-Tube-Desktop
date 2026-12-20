@@ -163,7 +163,9 @@ object InnerTube {
     fun sapisidHash(cookies: Map<String, String>, nowSec: Long = System.currentTimeMillis() / 1000): String? {
         val parts = listOf("SAPISIDHASH" to "SAPISID", "SAPISID1PHASH" to "__Secure-1PAPISID", "SAPISID3PHASH" to "__Secure-3PAPISID")
             .mapNotNull { (scheme, name) ->
-                val v = cookies[name] ?: (if (name == "SAPISID") cookies["__Secure-3PAPISID"] else null) ?: return@mapNotNull null
+                val v = cookies[name]
+                    ?: (if (name == "SAPISID") cookies["__Secure-3PAPISID"] ?: cookies["__Secure-1PAPISID"] else null)
+                    ?: return@mapNotNull null
                 "$scheme ${nowSec}_${sha1("$nowSec $v $ORIGIN")}"
             }
         return parts.takeIf { it.isNotEmpty() }?.joinToString(" ")

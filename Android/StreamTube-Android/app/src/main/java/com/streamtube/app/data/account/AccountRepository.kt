@@ -183,16 +183,26 @@ class AccountRepository(private val store: SecureStore) {
     /** Checks a set of youtube.com cookies belongs to a signed-in account, then keeps them. */
     suspend fun connectWeb(cookies: Map<String, String>, pageId: String?): AccountInfo {
         require(hasLogin(cookies)) { "These cookies aren't from a signed-in YouTube session." }
-        val auth = InnerTubeAuth.Cookies(cookies, pageId)
-        val r = InnerTube.call("account/account_menu", InnerTube.Client.WEB, auth) {}
-        val header = J.find(r, "activeAccountHeaderRenderer") ?: throw IOException("YouTube didn't accept the session")
+        var effectivePageId = pageId
+        var header = fetchAccountHeader(cookies, effectivePageId)
+        if (header == null && effectivePageId != null) {
+            effectivePageId = null
+            header = fetchAccountHeader(cookies, null)
+        }
+        if (header == null) throw IOException("YouTube didn't accept the session")
         val account = AccountInfo(
             name = J.optText(header["accountName"]) ?: J.optText(header["channelHandle"]) ?: throw IOException("Not signed in"),
             handle = J.optText(header["channelHandle"]),
             avatar = J.bestThumb(header["accountPhoto"]),
         )
-        lock.withLock { save(stored.copy(web = WebSession(cookies, pageId, account))) }
+        lock.withLock { save(stored.copy(web = WebSession(cookies, effectivePageId, account))) }
         return account
+    }
+
+    private suspend fun fetchAccountHeader(cookies: Map<String, String>, pageId: String?): kotlinx.serialization.json.JsonElement? {
+        val auth = InnerTubeAuth.Cookies(cookies, pageId)
+        val r = InnerTube.call("account/account_menu", InnerTube.Client.WEB, auth) {}
+        return J.find(r, "activeAccountHeaderRenderer")
     }
 
     suspend fun disconnectWeb() = lock.withLock { save(stored.copy(web = null)) }
@@ -376,7 +386,8 @@ class AccountRepository(private val store: SecureStore) {
         private const val SCOPE = "http://gdata.youtube.com https://www.googleapis.com/auth/youtube-paid-content"
 
         fun hasLogin(c: Map<String, String>) =
-            (c.containsKey("SAPISID") || c.containsKey("__Secure-3PAPISID")) && (c.containsKey("SID") || c.containsKey("__Secure-3PSID"))
+            (c.containsKey("SAPISID") || c.containsKey("__Secure-1PAPISID") || c.containsKey("__Secure-3PAPISID")) &&
+                (c.containsKey("SID") || c.containsKey("__Secure-1PSID") || c.containsKey("__Secure-3PSID"))
 
         /** The queries of a suggestqueries answer: `["", [["query", 0, …], …], …]`, possibly behind a JSONP wrapper. */
         internal fun parseSuggestions(text: String): List<String> {
