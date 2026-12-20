@@ -128,9 +128,13 @@ fn resolve_once(video_id: &str) -> Result<StreamInfo> {
     let res = resolve_anonymous(video_id);
     let res = match res {
         // the TV client answers live streams without an HLS manifest, and live
-        // playback needs one: "No playable stream found" (#268)
+        // playback needs one: "No playable stream found" (#268). When anonymous
+        // Apple clients are bot-checked on a flagged proxy, try the connected
+        // browser session (native WEB /player first, then yt-dlp with cookies).
         Ok(info) if info.is_live && info.hls_url.is_none() => visionos(video_id)
             .or_else(|_| ios(video_id))
+            .or_else(|_| web_live(video_id))
+            .or_else(|_| ytdlp_signed_in(video_id).unwrap_or_else(|| Err(anyhow!("no browser session"))))
             .ok()
             .filter(|i| i.hls_url.is_some())
             .map(Ok)
@@ -138,6 +142,38 @@ fn resolve_once(video_id: &str) -> Result<StreamInfo> {
         other => other,
     };
     with_sign_in_fallback(video_id, res)
+}
+
+/// Signed-in WEB `/player` lookup for live streams when TV sign-in omits `hlsManifestUrl`
+/// and anonymous `visionOS`/`iOS` are blocked by an IP bot check.
+fn web_live(video_id: &str) -> Result<StreamInfo> {
+    if !crate::api::web::connected() {
+        return Err(anyhow!("browser sign-in not connected"));
+    }
+    let sts = crate::api::jsc::player().ok().and_then(|p| p.sts);
+    let mut body = json!({
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+    });
+    if let Some(sts) = sts {
+        body["playbackContext"] = json!({
+            "contentPlaybackContext": {
+                "signatureTimestamp": sts,
+                "html5Preference": "HTML5_PREF_WANTS",
+            }
+        });
+    }
+    let r = crate::api::web::web_call("player", body)?;
+    if let Some(err) = playability_error(&r, Some("Web (signed in)")) {
+        return Err(err);
+    }
+    let mut info = parse_player(&r);
+    if info.hls_url.is_none() {
+        return Err(anyhow!("Web (signed in): no HLS manifest"));
+    }
+    info.source = "web-live";
+    Ok(info)
 }
 
 fn resolve_anonymous(video_id: &str) -> Result<StreamInfo> {
