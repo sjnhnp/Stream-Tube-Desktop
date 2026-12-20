@@ -121,6 +121,12 @@ mod playback_error_tests {
         let error = "Playback stopped before the end of the video.";
         assert_eq!(playback_error_message(error), error);
     }
+
+    #[::core::prelude::v1::test]
+    fn prefers_signed_in_ytdlp_error_over_anonymous_bot_check() {
+        let error = "Could not play this video: yt-dlp: Sign in to confirm you're not a bot\nyt-dlp (signed in): This video is members-only.";
+        assert_eq!(playback_error_message(error), "This video is for channel members only.");
+    }
 }
 
 #[cfg(test)]

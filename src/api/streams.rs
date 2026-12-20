@@ -169,8 +169,8 @@ fn web_live(video_id: &str) -> Result<StreamInfo> {
         return Err(err);
     }
     let mut info = parse_player(&r);
-    if info.hls_url.is_none() {
-        return Err(anyhow!("Web (signed in): no HLS manifest"));
+    if !info.is_live || info.hls_url.is_none() {
+        return Err(anyhow!("Web (signed in): no live HLS manifest"));
     }
     info.source = "web-live";
     Ok(info)
@@ -1301,7 +1301,10 @@ pub fn ytdlp_fallback(video_id: &str) -> Result<StreamInfo> {
         return match res {
             Ok(info) => Ok(info),
             Err(e) if ytdlp_path().is_none() => Err(e),
-            Err(e) => ytdlp_streams(video_id).map_err(|e2| anyhow!("{e}\nyt-dlp: {e2}")),
+            // If anonymous extraction works (e.g. expired cookies on a clean node), use it;
+            // otherwise keep the signed-in failure under `\nyt-dlp (signed in): ` so
+            // playback_error_message() does not mask it behind an anonymous bot-check error.
+            Err(e) => ytdlp_streams(video_id).map_err(|e2| anyhow!("yt-dlp: {e2}\nyt-dlp (signed in): {e}")),
         };
     }
     ytdlp_streams(video_id)
@@ -1334,14 +1337,22 @@ fn ytdlp_signed_in(video_id: &str) -> Option<Result<StreamInfo>> {
 /// Retries a resolution YouTube refused to an anonymous caller with the account.
 fn with_sign_in_fallback(video_id: &str, res: Result<StreamInfo>) -> Result<StreamInfo> {
     match res {
-        Err(e) if needs_sign_in(&format!("{e:#}")) => match ytdlp_signed_in(video_id) {
-            Some(Ok(info)) => Ok(info),
-            Some(Err(e2)) => Err(anyhow!("{e}\nyt-dlp (signed in): {e2}")),
-            None if crate::api::auth::signed_in() => Err(anyhow!(
-                "{e}\nYouTube wants a signed-in viewer for this video, and playing it with your account failed. Connect a browser session under “YouTube watch history” in Settings and Stream Tube will play it with your account through yt-dlp."
-            )),
-            None => Err(e),
-        },
+        Err(e) if needs_sign_in(&format!("{e:#}")) => {
+            // Try native signed-in WEB /player first for live streams so restricted proxies
+            // work even when `stream_backend` is "tv" (where TV returns UNPLAYABLE instead of
+            // an empty live response) and without waiting for a yt-dlp subprocess.
+            if let Ok(info) = web_live(video_id) {
+                return Ok(info);
+            }
+            match ytdlp_signed_in(video_id) {
+                Some(Ok(info)) => Ok(info),
+                Some(Err(e2)) => Err(anyhow!("{e}\nyt-dlp (signed in): {e2}")),
+                None if crate::api::auth::signed_in() => Err(anyhow!(
+                    "{e}\nYouTube wants a signed-in viewer for this video, and playing it with your account failed. Connect a browser session under “YouTube watch history” in Settings and Stream Tube will play it with your account through yt-dlp."
+                )),
+                None => Err(e),
+            }
+        }
         other => other,
     }
 }
