@@ -323,6 +323,19 @@ class WatchReporterTest {
             WebViewJsChallengeSolver.SolvedChallenges(n = mapOf("qn_raw" to "qn_ok")),
         )
         assertEquals("qn_ok", WebViewJsChallengeSolver.extractQueryParam(hlsSolved!!, "n"))
+
+        // Already-signed `/sig/` and `/signature/` segments must NEVER be fed into EJS sig decryption.
+        val signedLive = "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1/n/raw_n/sig/VALID_SIG_108/playlist/index.m3u8"
+        val signedMc = AuthenticatedStreamExtractor.extractManifestChallenge(signedLive)
+        assertEquals("raw_n", signedMc.pathN)
+        assertEquals(null, signedMc.pathSigKey)
+        assertEquals(null, signedMc.pathSig)
+        assertEquals(
+            "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1/n/solved_n/sig/VALID_SIG_108/playlist/index.m3u8",
+            AuthenticatedStreamExtractor.applyManifestChallenge(signedMc, solved),
+        )
+        val alreadySignature = "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1/signature/VALID_SIG/playlist/index.m3u8"
+        assertEquals(null, AuthenticatedStreamExtractor.extractManifestChallenge(alreadySignature).pathSig)
     }
 
     @Test fun webSignInMergesSubdomainCookiesAndAccepts1PCookies() {

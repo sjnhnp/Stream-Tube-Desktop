@@ -62,7 +62,8 @@ internal object AuthenticatedStreamExtractor {
     private val JSON_TYPE = "application/json".toMediaType()
     private val CODEC_RE = Regex("""codecs="([^"]+)"""")
     private val PATH_N_RE = Regex("""/n/([^/]+)""")
-    private val PATH_SIG_RE = Regex("""/(s|sig|signature)/([^/]+)""")
+    // Only match encrypted `/s/<cipher>` segments; `/sig/` and `/signature/` are already valid signatures.
+    private val PATH_SIG_RE = Regex("""/s/([^/]+)""")
 
     /** True when [e] (or any of its causes) looks like YouTube's proxy/IP bot verification. */
     fun isBotCheckError(e: Throwable): Boolean {
@@ -345,7 +346,14 @@ internal object AuthenticatedStreamExtractor {
         }
 
         nextDeferred.cancel()
-        throw liveManifestMissingError ?: lastError ?: IOException("All fallback stream clients failed")
+        // Only surface TV's LiveManifestMissingException when no browser cookie session was available
+        // (otherwise prefer lastError so a real WEB failure like HTTP 403/solver error is not hidden).
+        val errorToThrow = if (webAuth == null) {
+            liveManifestMissingError ?: lastError
+        } else {
+            lastError ?: liveManifestMissingError
+        }
+        throw errorToThrow ?: IOException("All fallback stream clients failed")
     }
 
     private fun pickProbeUrl(d: VideoDetails): String? {
@@ -450,8 +458,8 @@ internal object AuthenticatedStreamExtractor {
         val queryN = WebViewJsChallengeSolver.extractQueryParam(url, "n")?.takeIf { it.isNotBlank() }
         val pathN = PATH_N_RE.find(url)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
         val sigMatch = PATH_SIG_RE.find(url)
-        val pathSigKey = sigMatch?.groupValues?.getOrNull(1)
-        val pathSig = sigMatch?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() }
+        val pathSigKey = if (sigMatch != null) "s" else null
+        val pathSig = sigMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
         return ManifestChallenge(url, queryN, pathN, pathSigKey, pathSig)
     }
 
