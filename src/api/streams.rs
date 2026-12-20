@@ -781,6 +781,24 @@ fn tv(video_id: &str) -> Result<StreamInfo> {
     if let Some(err) = playability_error(&r, Some(label)) {
         return Err(err);
     }
+    // TV returns manifestless post-live DASH adaptive formats for just-ended livestreams
+    // (`isPostLiveDvr: true`, no `hlsManifestUrl`); mpv cannot demux them as standalone files,
+    // so prefer the signed-in WEB HLS manifest (with `/n/` unlocked) right away.
+    let is_post_live_dvr = r.pointer("/videoDetails/isPostLiveDvr").and_then(Value::as_bool).unwrap_or(false);
+    if is_post_live_dvr && r.pointer("/streamingData/hlsManifestUrl").is_none() {
+        match web_live(video_id) {
+            Ok(hls_info) if hls_info.hls_url.is_some() => {
+                if crate::perf::on() {
+                    eprintln!("[streams] {label}: post_live DVR redirected to web-live HLS in {:?}", t.elapsed());
+                }
+                return Ok(hls_info);
+            }
+            Err(e) if crate::perf::on() => {
+                eprintln!("[streams] web_live failed for post_live {video_id}: {e}");
+            }
+            _ => {}
+        }
+    }
     unlock_stream_urls(&mut r, &player).map_err(|e| anyhow!("{label}: {e}"))?;
     let mut info = parse_player(&r);
     info.source = if token.is_some() { "tv-account" } else { "tv" };
@@ -1365,6 +1383,20 @@ pub fn ytdlp_streams(video_id: &str) -> Result<StreamInfo> {
 /// session (`cookies.txt`) when available so flagged proxies and account-gated
 /// videos do not fail anonymously.
 pub fn ytdlp_fallback(video_id: &str) -> Result<StreamInfo> {
+    // Prefer unlocked signed-in WEB HLS for live / post_live DVR streams before yt-dlp
+    // (yt-dlp only yields `http_dash_segments` for post_live streams).
+    match web_live(video_id) {
+        Ok(info) if info.hls_url.is_some() => {
+            if crate::perf::on() {
+                eprintln!("[streams] ytdlp_fallback served {video_id} via web-live HLS");
+            }
+            return Ok(info);
+        }
+        Err(e) if crate::perf::on() => {
+            eprintln!("[streams] web_live failed in ytdlp_fallback for {video_id}: {e}");
+        }
+        _ => {}
+    }
     if let Some(res) = ytdlp_signed_in(video_id) {
         return match res {
             Ok(info) => Ok(info),
