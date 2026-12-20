@@ -202,7 +202,7 @@ class AccountRepository(private val store: SecureStore) {
     private suspend fun fetchAccountHeader(cookies: Map<String, String>, pageId: String?): kotlinx.serialization.json.JsonElement? {
         val auth = InnerTubeAuth.Cookies(cookies, pageId)
         val r = InnerTube.call("account/account_menu", InnerTube.Client.WEB, auth) {}
-        return J.find(r, "activeAccountHeaderRenderer")
+        return J.find(r, "activeAccountHeaderRenderer") ?: J.find(r, "googleAccountHeaderRenderer")
     }
 
     suspend fun disconnectWeb() = lock.withLock { save(stored.copy(web = null)) }

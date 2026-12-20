@@ -62,10 +62,20 @@ import kotlinx.coroutines.launch
 internal fun isSignInHost(url: Uri?): Boolean {
     if (url == null || url.scheme != "https") return false
     val host = url.host?.lowercase() ?: return false
-    return host == "accounts.google.com" || host == "myaccount.google.com" || host == "consent.google.com" ||
-        Regex("""accounts\.google\.[a-z]{2,3}(\.[a-z]{2})?""").matches(host) ||
-        host == "youtube.com" || host.endsWith(".youtube.com") || host == "accounts.youtube.com" ||
-        host == "gds.google.com"
+    return host == "google.com" || host.endsWith(".google.com") ||
+        Regex("""([a-z0-9-]+\.)?google\.[a-z]{2,3}(\.[a-z]{2})?""").matches(host) ||
+        host == "youtube.com" || host.endsWith(".youtube.com") ||
+        host == "gstatic.com" || host.endsWith(".gstatic.com")
+}
+
+/** True only once the WebView has actually landed on YouTube (not mid-redirect on accounts.youtube.com or /signin). */
+internal fun isYouTubeLandingUrl(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+    val host = uri.host?.lowercase().orEmpty()
+    if (host != "youtube.com" && host != "www.youtube.com" && host != "m.youtube.com") return false
+    val path = uri.path.orEmpty().lowercase()
+    return !path.startsWith("/signin") && !path.startsWith("/accounts/")
 }
 
 private const val SIGN_IN_URL = "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true" +
@@ -119,7 +129,9 @@ fun WebSignInScreen(onDone: (String?) -> Unit) {
     val context = LocalContext.current
     var progress by remember { mutableFloatStateOf(0f) }
     var host by remember { mutableStateOf("accounts.google.com") }
+    var currentUrl by remember { mutableStateOf(SIGN_IN_URL) }
     var finishing by remember { mutableStateOf(false) }
+    var connectError by remember { mutableStateOf<String?>(null) }
     var webView by remember { mutableStateOf<WebView?>(null) }
 
     // Keep the password page out of screenshots and the recent-apps preview.
@@ -132,19 +144,23 @@ fun WebSignInScreen(onDone: (String?) -> Unit) {
             webView?.destroy()
         }
     }
-    BackHandler {
-        val w = webView
-        if (w != null && w.canGoBack() && !finishing) w.goBack() else onDone(null)
-    }
 
-    fun capture(view: WebView, reportMissing: Boolean = false) {
+    fun capture(view: WebView, manual: Boolean = false) {
         if (finishing) return
         val cookies = readYouTubeCookies()
-        if (!AccountRepository.hasLogin(cookies)) {
-            if (reportMissing) onDone("Couldn't find a signed-in YouTube session yet. Please finish signing in first.")
+        val ready = if (manual) {
+            AccountRepository.hasLogin(cookies)
+        } else {
+            AccountRepository.hasLogin(cookies) && cookies.containsKey("LOGIN_INFO")
+        }
+        if (!ready) {
+            if (manual) {
+                connectError = "Couldn't find signed-in YouTube cookies yet (found ${cookies.size} cookies). Wait for YouTube to finish loading and tap ✓ again."
+            }
             return
         }
         finishing = true
+        connectError = null
         // The page's own session id, for brand accounts (as the desktop app reads it).
         view.evaluateJavascript(
             "(function(){try{return (window.ytcfg&&ytcfg.get('LOGGED_IN')===true)?(ytcfg.get('DELEGATED_SESSION_ID')||''):''}catch(e){return ''}})()",
@@ -152,20 +168,37 @@ fun WebSignInScreen(onDone: (String?) -> Unit) {
             val pageId = raw?.trim('"')?.takeIf { it.isNotEmpty() && it.length <= 32 && it.all(Char::isDigit) }
             c.scope.launch {
                 val result = runCatching { c.account.connectWeb(cookies, pageId) }
-                wipeWebViewData(view)
-                onDone(result.fold({ "Connected as ${it.name}" }, { it.message ?: "Couldn't connect" }))
+                result.fold(
+                    onSuccess = { acc ->
+                        wipeWebViewData(view)
+                        onDone("Connected as ${acc.name}")
+                    },
+                    onFailure = { err ->
+                        // Keep the WebView & cookies alive so redirects can finish or user can retry with ✓.
+                        finishing = false
+                        connectError = err.message ?: "Couldn't connect Google session"
+                    },
+                )
             }
         }
     }
 
-    fun isYouTubeHost(h: String): Boolean = h == "youtube.com" || h.endsWith(".youtube.com")
+    BackHandler {
+        val w = webView
+        when {
+            finishing -> Unit
+            w != null && w.canGoBack() -> w.goBack()
+            w != null && AccountRepository.hasLogin(readYouTubeCookies()) -> capture(w, manual = true)
+            else -> onDone(null)
+        }
+    }
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).statusBarsPadding()) {
         Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = {
                 val w = webView
                 if (w != null && !finishing && AccountRepository.hasLogin(readYouTubeCookies())) {
-                    capture(w)
+                    capture(w, manual = true)
                 } else {
                     onDone(null)
                 }
@@ -177,13 +210,24 @@ fun WebSignInScreen(onDone: (String?) -> Unit) {
                     Text(host, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            if (!finishing && isYouTubeHost(host)) {
-                IconButton(onClick = { webView?.let { capture(it, reportMissing = true) } }) {
+            if (!finishing && isYouTubeLandingUrl(currentUrl)) {
+                IconButton(onClick = { webView?.let { capture(it, manual = true) } }) {
                     Icon(Icons.Filled.Check, "Finish sign-in")
                 }
             } else {
                 Spacer(Modifier.width(12.dp))
             }
+        }
+        connectError?.let { msg ->
+            Text(
+                msg,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.errorContainer)
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+            )
         }
         AnimatedVisibility(progress in 0.01f..0.99f, enter = fadeIn(), exit = fadeOut()) {
             LinearProgressIndicator(progress = { progress }, Modifier.fillMaxWidth())
@@ -191,7 +235,6 @@ fun WebSignInScreen(onDone: (String?) -> Unit) {
         Box(Modifier.fillMaxSize()) {
             AndroidView(
                 factory = { ctx ->
-                    wipeWebViewData(null)
                     WebView(ctx).apply {
                         settings.apply {
                             javaScriptEnabled = true
@@ -214,40 +257,52 @@ fun WebSignInScreen(onDone: (String?) -> Unit) {
                             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                                 val url = request.url
                                 if (isSignInHost(url)) return false
-                                // Help links and the like: the user's own browser, never this page.
-                                if (url.scheme == "https" || url.scheme == "http") {
-                                    runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-                                }
+                                // Never hand off YouTube/intent deep links to the external YouTube app during sign-in.
+                                val scheme = url.scheme?.lowercase().orEmpty()
+                                if (scheme != "https" && scheme != "http") return true
+                                // Help links and non-Google pages open in the user's browser instead.
+                                runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, url).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
                                 return true
                             }
 
                             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                                if (url != null) currentUrl = url
                                 host = Uri.parse(url).host.orEmpty()
                             }
 
                             override fun onPageFinished(view: WebView, url: String?) {
-                                val h = Uri.parse(url).host.orEmpty()
-                                host = h
-                                if (isYouTubeHost(h)) {
-                                    capture(view)
+                                if (url != null) currentUrl = url
+                                host = Uri.parse(url).host.orEmpty()
+                                if (isYouTubeLandingUrl(url)) {
+                                    capture(view, manual = false)
                                     // Retry shortly in case CookieManager finishes persisting or SPA JS sets cookies late.
                                     view.postDelayed({
-                                        if (!finishing && view.isAttachedToWindow) capture(view)
-                                    }, 1_200L)
+                                        if (!finishing && view.isAttachedToWindow && isYouTubeLandingUrl(view.url)) {
+                                            capture(view, manual = false)
+                                        }
+                                    }, 1_500L)
                                 }
                             }
 
                             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
-                                val h = Uri.parse(url).host.orEmpty()
-                                host = h
-                                if (isYouTubeHost(h)) capture(view)
+                                if (url != null) currentUrl = url
+                                host = Uri.parse(url).host.orEmpty()
+                                if (isYouTubeLandingUrl(url)) capture(view, manual = false)
                             }
                         }
                         webChromeClient = object : android.webkit.WebChromeClient() {
                             override fun onProgressChanged(view: WebView, newProgress: Int) { progress = newProgress / 100f }
                         }
-                        loadUrl(SIGN_IN_URL)
                         webView = this
+                        // Wait for old cookies to finish clearing before starting ServiceLogin so
+                        // asynchronous deletion cannot race with newly written sign-in cookies.
+                        WebStorage.getInstance().deleteAllData()
+                        clearCache(true)
+                        clearHistory()
+                        clearFormData()
+                        CookieManager.getInstance().removeAllCookies {
+                            post { if (isAttachedToWindow || webView === this) loadUrl(SIGN_IN_URL) }
+                        }
                     }
                 },
                 modifier = Modifier.fillMaxSize(),
