@@ -179,7 +179,7 @@ fn web_live(video_id: &str) -> Result<StreamInfo> {
 fn resolve_anonymous(video_id: &str) -> Result<StreamInfo> {
     let mode = crate::store::settings_snapshot().stream_backend.clone();
     match mode.as_str() {
-        "ytdlp" => ytdlp_streams(video_id),
+        "ytdlp" => ytdlp_fallback(video_id),
         "tv" => tv(video_id)
             .or_else(|e| visionos(video_id).map_err(|e2| anyhow!("{e}\n{e2}")))
             .or_else(|e| ios(video_id).map_err(|e2| anyhow!("{e}\n{e2}"))),
@@ -1292,6 +1292,21 @@ pub fn ytdlp_streams(video_id: &str) -> Result<StreamInfo> {
     ytdlp_streams_with(video_id, None)
 }
 
+/// Fallback `yt-dlp` extraction after built-in streams fail to open in mpv
+/// (or when the user selects the `ytdlp` backend). Prefers the connected browser
+/// session (`cookies.txt`) when available so flagged proxies and account-gated
+/// videos do not fail anonymously.
+pub fn ytdlp_fallback(video_id: &str) -> Result<StreamInfo> {
+    if let Some(res) = ytdlp_signed_in(video_id) {
+        return match res {
+            Ok(info) => Ok(info),
+            Err(e) if ytdlp_path().is_none() => Err(e),
+            Err(e) => ytdlp_streams(video_id).map_err(|e2| anyhow!("{e}\nyt-dlp: {e2}")),
+        };
+    }
+    ytdlp_streams(video_id)
+}
+
 /// Whether YouTube refused an anonymous caller: a bot check, an age check, or
 /// a video only signed-in viewers may see.
 pub(crate) fn verification_requested(error: &str) -> bool {
@@ -1477,7 +1492,7 @@ fn ytdlp_inventory(video_id: &str, out: &std::process::Output) -> Result<StreamI
         }
     }
     if info.video.is_empty() && info.muxed.is_empty() && info.audio.is_empty() && info.hls_url.is_none() {
-        if let Some(reason) = stderr.lines().rev().find(|line| needs_sign_in(line)) {
+        if let Some(reason) = ytdlp_empty_reason(&stderr) {
             return Err(anyhow!("{reason}"));
         }
         return Err(anyhow!("No playable stream found"));
@@ -1532,6 +1547,30 @@ fn ytdlp_inventory(video_id: &str, out: &std::process::Output) -> Result<StreamI
         });
     sort_formats(&mut info);
     Ok(info)
+}
+
+fn ytdlp_empty_reason(stderr: &str) -> Option<&str> {
+    let lines: Vec<&str> = stderr.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if let Some(reason) = lines.iter().copied().rev().find(|line| needs_sign_in(line)) {
+        return Some(reason);
+    }
+    for line in lines.iter().copied().rev() {
+        if line.starts_with("ERROR:") {
+            return Some(line);
+        }
+        if let Some(rest) = line.strip_prefix("WARNING: [youtube]") {
+            let lower = rest.to_ascii_lowercase();
+            let noise = lower.contains("javascript runtime")
+                || lower.contains("sabr")
+                || lower.contains("po token")
+                || lower.contains("formats have been skipped")
+                || lower.contains("missing a url");
+            if !noise && !rest.trim().is_empty() {
+                return Some(line);
+            }
+        }
+    }
+    None
 }
 
 /// Selects the best video + audio pair for a max height and codec preference.
@@ -2005,5 +2044,24 @@ mod playability_tests {
     fn ok_playability_has_no_error() {
         let ok = json!({ "playabilityStatus": { "status": "OK" } });
         assert!(playability_error(&ok, Some("visionOS")).is_none());
+    }
+
+    #[test]
+    fn ytdlp_empty_reason_surfaces_actionable_youtube_errors_and_skips_noise() {
+        use super::ytdlp_empty_reason;
+        let noisy = "WARNING: [youtube] No supported JavaScript runtime could be found.\nWARNING: [youtube] abc: Some web_safari client https formats have been skipped as they are missing a url. YouTube is forcing SABR streaming for this client";
+        assert_eq!(ytdlp_empty_reason(noisy), None);
+
+        let ended = "WARNING: [youtube] jfKfPfyJRdk: This live stream recording is not available.\nWARNING: No video formats found!";
+        assert_eq!(
+            ytdlp_empty_reason(ended),
+            Some("WARNING: [youtube] jfKfPfyJRdk: This live stream recording is not available.")
+        );
+
+        let bot = "WARNING: [youtube] abc: Sign in to confirm you're not a bot\nERROR: something else";
+        assert_eq!(
+            ytdlp_empty_reason(bot),
+            Some("WARNING: [youtube] abc: Sign in to confirm you're not a bot")
+        );
     }
 }
