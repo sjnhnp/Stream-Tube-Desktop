@@ -75,11 +75,13 @@ internal fun isYouTubeLandingUrl(url: String?): Boolean {
     val host = uri.host?.lowercase().orEmpty()
     if (host != "youtube.com" && host != "www.youtube.com" && host != "m.youtube.com") return false
     val path = uri.path.orEmpty().lowercase()
-    return !path.startsWith("/signin") && !path.startsWith("/accounts/")
+    return !path.startsWith("/signin") && !path.startsWith("/accounts/") && !path.startsWith("/oops")
 }
 
-private const val SIGN_IN_URL = "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true" +
-    "&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26next%3Dhttps%253A%252F%252Fwww.youtube.com%252F"
+// Start on m.youtube.com/signin rather than jumping straight to accounts.google.com/ServiceLogin?app=desktop:
+// YouTube sets its required pre-login cookies (__Secure-YNID, YSC, VISITOR_INFO1_LIVE) and redirects with
+// ltmpl=mobile&app=m&noapp=1, avoiding the red "There was an issue signing you into YouTube" (/oops) page.
+private const val SIGN_IN_URL = "https://m.youtube.com/signin"
 
 private fun Context.activity(): Activity? = when (this) {
     is Activity -> this
@@ -128,7 +130,7 @@ fun WebSignInScreen(onDone: (String?) -> Unit) {
     val c = LocalContainer.current
     val context = LocalContext.current
     var progress by remember { mutableFloatStateOf(0f) }
-    var host by remember { mutableStateOf("accounts.google.com") }
+    var host by remember { mutableStateOf("m.youtube.com") }
     var currentUrl by remember { mutableStateOf(SIGN_IN_URL) }
     var finishing by remember { mutableStateOf(false) }
     var connectError by remember { mutableStateOf<String?>(null) }
