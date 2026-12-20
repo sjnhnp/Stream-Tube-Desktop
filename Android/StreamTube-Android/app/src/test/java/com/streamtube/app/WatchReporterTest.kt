@@ -297,4 +297,31 @@ class WatchReporterTest {
         assertEquals(1, details.related.size)
         assertEquals("MxQI0KE4oNo", (details.related[0] as com.streamtube.app.data.model.VideoItem).id)
     }
+
+    @Test fun liveManifestChallengeRewritingAndDetectionWork() {
+        val url = "https://manifest.googlevideo.com/api/manifest/dash/expire/1/n/raw_n/s/raw_sig/playlist/index.mpd"
+        assertTrue(AuthenticatedStreamExtractor.isManifestUrl(url))
+        assertFalse(AuthenticatedStreamExtractor.isManifestUrl("https://rr1.googlevideo.com/videoplayback?itag=137"))
+
+        val mc = AuthenticatedStreamExtractor.extractManifestChallenge(url)
+        assertEquals("raw_n", mc.pathN)
+        assertEquals("s", mc.pathSigKey)
+        assertEquals("raw_sig", mc.pathSig)
+
+        val solved = WebViewJsChallengeSolver.SolvedChallenges(
+            n = mapOf("raw_n" to "solved_n"),
+            sig = mapOf("raw_sig" to "solved_sig"),
+        )
+        assertEquals(
+            "https://manifest.googlevideo.com/api/manifest/dash/expire/1/n/solved_n/signature/solved_sig/playlist/index.mpd",
+            AuthenticatedStreamExtractor.applyManifestChallenge(mc, solved),
+        )
+
+        val hlsQuery = "https://manifest.googlevideo.com/api/manifest/hls_variant?n=qn_raw&itag=96"
+        val hlsSolved = AuthenticatedStreamExtractor.applyManifestChallenge(
+            AuthenticatedStreamExtractor.extractManifestChallenge(hlsQuery),
+            WebViewJsChallengeSolver.SolvedChallenges(n = mapOf("qn_raw" to "qn_ok")),
+        )
+        assertEquals("qn_ok", WebViewJsChallengeSolver.extractQueryParam(hlsSolved!!, "n"))
+    }
 }

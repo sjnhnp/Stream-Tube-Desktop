@@ -28,11 +28,15 @@ fn playback_error_message(error: &str) -> String {
         return crate::i18n::t("No playable stream found").into();
     }
     let lower = error.to_ascii_lowercase();
-    if lower.contains("sign in to confirm") && (lower.contains("not a bot") || lower.contains("your age")) {
+    let is_verification = (lower.contains("sign in to confirm") && (lower.contains("not a bot") || lower.contains("your age")))
+        || crate::api::streams::verification_requested(&lower);
+    if is_verification {
         let msg = if crate::incognito::active() {
             "YouTube blocked anonymous playback for this video. Turn off Incognito to play it with your account."
         } else if crate::api::web::connected() {
             "YouTube requested verification before providing a video stream."
+        } else if crate::api::auth::signed_in() {
+            "YouTube requested verification again when opening this video with your account."
         } else {
             "YouTube blocked anonymous playback for this video. Connect “YouTube watch history” in Settings to play it with your account, or try another network."
         };
@@ -96,6 +100,14 @@ mod playback_error_tests {
         let _guard = crate::incognito::TestGuard::enable();
         let message = playback_error_message("visionOS: Sign in to confirm you’re not a bot");
         assert!(message.contains("Turn off Incognito"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn explains_localized_login_required_without_false_network_error() {
+        let error = "visionOS: 请登录以确认你不是机器人 (LOGIN_REQUIRED)\nYouTube wants a signed-in viewer for this video, and playing it with your account failed. Connect a browser session under “YouTube watch history” in Settings and Stream Tube will play it with your account through yt-dlp.";
+        let message = playback_error_message(error);
+        assert!(!message.contains("Check your connection"), "unexpected network message: {message}");
+        assert!(message.contains("anonymous playback") || message.contains("verification"), "unexpected message: {message}");
     }
 
     #[::core::prelude::v1::test]

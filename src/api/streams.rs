@@ -89,7 +89,8 @@ fn resolve(video_id: &str) -> Result<StreamInfo> {
 
 /// "Sign in to confirm you're not a bot": YouTube flagged this network's address.
 fn bot_check(error: &str) -> bool {
-    error.to_ascii_lowercase().contains("not a bot")
+    let lower = error.to_ascii_lowercase();
+    lower.contains("not a bot") || lower.contains("login_required")
 }
 
 /// YouTube's bot check is per address: on some networks it refuses a video over

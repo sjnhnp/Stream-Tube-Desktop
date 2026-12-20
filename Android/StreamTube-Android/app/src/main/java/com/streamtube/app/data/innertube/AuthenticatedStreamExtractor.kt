@@ -42,6 +42,9 @@ import java.net.URLDecoder
  */
 internal object AuthenticatedStreamExtractor {
     private const val ORIGIN = "https://www.youtube.com"
+    private const val VISION_VERSION = "1.02"
+    private const val VISION_UA =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
     private const val ANDROID_VR_VERSION = "1.65.10"
     private const val ANDROID_VR_UA =
         "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
@@ -50,8 +53,16 @@ internal object AuthenticatedStreamExtractor {
     private const val ANDROID_VERSION = "20.10.38"
     private const val ANDROID_UA = "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip"
 
+    private const val VISITOR_TTL_MS = 6 * 3600_000L
+    @Volatile private var cachedVisitor: Pair<String, Long>? = null
+
+    /** Thrown when an authenticated client answers OK for a live stream without an HLS/DASH manifest. */
+    class LiveManifestMissingException(message: String) : IOException(message)
+
     private val JSON_TYPE = "application/json".toMediaType()
     private val CODEC_RE = Regex("""codecs="([^"]+)"""")
+    private val PATH_N_RE = Regex("""/n/([^/]+)""")
+    private val PATH_SIG_RE = Regex("""/(s|sig|signature)/([^/]+)""")
 
     /** True when [e] (or any of its causes) looks like YouTube's proxy/IP bot verification. */
     fun isBotCheckError(e: Throwable): Boolean {
@@ -165,6 +176,8 @@ internal object AuthenticatedStreamExtractor {
         data class VerifiedCandidate(
             val player: JsonElement,
             val solvedUrls: Map<JsonElement, String>?,
+            val hlsUrlOverride: String?,
+            val dashUrlOverride: String?,
         )
 
         suspend fun tryCandidate(
@@ -173,22 +186,39 @@ internal object AuthenticatedStreamExtractor {
         ): VerifiedCandidate {
             val (r, script, warmupProbe) = fetch()
             ensurePlayable(r, label)
-            val solvedUrls = if (script != null) {
-                solveFormatUrlsWithEjs(r, script)
+            val solvedBundle = if (script != null) {
+                solvePlayerWithEjs(r, script)
             } else {
                 null
             }
             val unlock: (JsonElement) -> String? = { f ->
-                if (solvedUrls != null) solvedUrls[f]
+                if (solvedBundle != null) solvedBundle.formats[f]
                 else J.str(f["url"])?.takeIf { it.isNotBlank() && !hasNParam(it) }
             }
             // Pick probe URL directly from player response so HTTP probing runs IN PARALLEL with `next`.
-            val provisional = buildVideoDetails(videoId, r, next = null, unlockUrl = unlock)
-            val probeUrl = pickProbeUrl(provisional) ?: throw IOException("$label returned no playable formats")
+            val provisional = buildVideoDetails(
+                videoId = videoId,
+                player = r,
+                next = null,
+                hlsUrlOverride = solvedBundle?.hlsUrl,
+                dashUrlOverride = solvedBundle?.dashUrl,
+                unlockUrl = unlock,
+            )
+            val probeUrl = pickProbeUrl(provisional)
+                ?: if (provisional.isLive) {
+                    throw LiveManifestMissingException("$label returned live stream without HLS/DASH manifest")
+                } else {
+                    throw IOException("$label returned no playable formats")
+                }
             if (!probePlayableUrl(probeUrl, warmupRetries = warmupProbe)) {
                 throw IOException("$label stream URL failed HTTP probe")
             }
-            return VerifiedCandidate(r, solvedUrls)
+            return VerifiedCandidate(
+                player = r,
+                solvedUrls = solvedBundle?.formats,
+                hlsUrlOverride = solvedBundle?.hlsUrl,
+                dashUrlOverride = solvedBundle?.dashUrl,
+            )
         }
 
         suspend fun finalize(winner: VerifiedCandidate): VideoDetails {
@@ -201,6 +231,8 @@ internal object AuthenticatedStreamExtractor {
                     videoId = videoId,
                     player = winner.player,
                     next = next,
+                    hlsUrlOverride = winner.hlsUrlOverride,
+                    dashUrlOverride = winner.dashUrlOverride,
                     unlockUrl = { f ->
                         if (winner.solvedUrls != null) {
                             winner.solvedUrls[f]
@@ -233,11 +265,13 @@ internal object AuthenticatedStreamExtractor {
         val androidVrCandidate: Pair<String, suspend () -> Triple<JsonElement, WebViewJsChallengeSolver.TvPlayerScript?, Boolean>> =
             "ANDROID_VR" to { Triple(fetchAndroidVrPlayer(videoId), null, false) }
         val otherDirectCandidates: List<Pair<String, suspend () -> Triple<JsonElement, WebViewJsChallengeSolver.TvPlayerScript?, Boolean>>> = listOf(
+            "VISIONOS" to { Triple(fetchVisionOsPlayer(videoId), null, false) },
             "IOS" to { Triple(fetchIosPlayer(videoId), null, false) },
             "ANDROID" to { Triple(fetchAndroidPlayer(videoId), null, false) },
         )
 
         var lastError: Exception? = null
+        var liveManifestMissingError: LiveManifestMissingException? = null
 
         // When bot-checked/age-restricted and TV-signed-in, race ANDROID_VR (instant 0ms warmup
         // when unblocked) in parallel with signed-in TVHTML5 (bypasses IP bot-checks).
@@ -255,6 +289,7 @@ internal object AuthenticatedStreamExtractor {
                         } catch (e: CancellationException) {
                             throw e
                         } catch (e: Exception) {
+                            if (e is LiveManifestMissingException) liveManifestMissingError = e
                             errors.add(e)
                             if (remaining.decrementAndGet() == 0 && !winner.isCompleted) {
                                 winner.completeExceptionally(errors.lastOrNull() ?: e)
@@ -304,12 +339,13 @@ internal object AuthenticatedStreamExtractor {
                 nextDeferred.cancel()
                 throw e
             } catch (e: Exception) {
+                if (e is LiveManifestMissingException) liveManifestMissingError = e
                 lastError = e
             }
         }
 
         nextDeferred.cancel()
-        throw lastError ?: IOException("All fallback stream clients failed")
+        throw liveManifestMissingError ?: lastError ?: IOException("All fallback stream clients failed")
     }
 
     private fun pickProbeUrl(d: VideoDetails): String? {
@@ -319,15 +355,24 @@ internal object AuthenticatedStreamExtractor {
         return d.muxedStreams.firstOrNull()?.url ?: d.hlsUrl ?: d.dashUrl
     }
 
+    internal fun isManifestUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains("manifest.googlevideo.com") ||
+            lower.contains("/api/manifest/") ||
+            lower.contains(".m3u8") ||
+            lower.contains(".mpd")
+    }
+
     /**
-     * Probes [url] with `Range: bytes=0-0` to verify HTTP 200/206 before handing to ExoPlayer.
-     * When [warmupRetries] is true (TVHTML5/WEB), polls briefly across YouTube's ~2-3s initial
-     * CDN activation delay (where newly minted TV URLs answer 403 before flipping to 206).
+     * Probes [url] to verify HTTP 200/206 before handing to ExoPlayer.
+     * Manifest URLs (HLS/DASH) omit `Range: bytes=0-0` because some CDN edges answer 416/403
+     * to single-byte ranges on `.m3u8`/`.mpd` endpoints.
+     * When [warmupRetries] is true (TVHTML5/WEB), polls tightly across YouTube's ~1.5-3s initial
+     * CDN activation delay (where newly minted TV URLs answer 403 before flipping to 200/206).
      */
     private suspend fun probePlayableUrl(url: String, warmupRetries: Boolean = false): Boolean =
         withContext(Dispatchers.IO) {
-            // Poll tightly across YouTube's ~1.5-3s TV CDN activation window so playback starts
-            // immediately once the URL flips from 403 to 206 instead of oversleeping.
+            val isManifest = isManifestUrl(url)
             val delaysMs = if (warmupRetries) longArrayOf(0L, 350L, 450L, 550L, 650L, 750L, 850L) else longArrayOf(0L)
             for (waitMs in delaysMs) {
                 if (waitMs > 0L) delay(waitMs)
@@ -335,7 +380,7 @@ internal object AuthenticatedStreamExtractor {
                     val req = Request.Builder()
                         .url(url)
                         .header("User-Agent", Http.BROWSER_UA)
-                        .header("Range", "bytes=0-0")
+                        .apply { if (!isManifest) header("Range", "bytes=0-0") }
                         .build()
                     Http.mediaClient.newCall(req).execute().use { it.code }
                 }.getOrDefault(-1)
@@ -393,21 +438,83 @@ internal object AuthenticatedStreamExtractor {
         return out
     }
 
-    private suspend fun solveFormatUrlsWithEjs(
+    internal data class ManifestChallenge(
+        val url: String,
+        val queryN: String?,
+        val pathN: String?,
+        val pathSigKey: String?,
+        val pathSig: String?,
+    )
+
+    internal fun extractManifestChallenge(url: String): ManifestChallenge {
+        val queryN = WebViewJsChallengeSolver.extractQueryParam(url, "n")?.takeIf { it.isNotBlank() }
+        val pathN = PATH_N_RE.find(url)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+        val sigMatch = PATH_SIG_RE.find(url)
+        val pathSigKey = sigMatch?.groupValues?.getOrNull(1)
+        val pathSig = sigMatch?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() }
+        return ManifestChallenge(url, queryN, pathN, pathSigKey, pathSig)
+    }
+
+    internal fun applyManifestChallenge(
+        mc: ManifestChallenge,
+        solved: WebViewJsChallengeSolver.SolvedChallenges,
+    ): String? {
+        var out = mc.url
+        if (mc.queryN != null) {
+            val s = solved.n[mc.queryN] ?: return null
+            out = WebViewJsChallengeSolver.setQueryParam(out, "n", s) ?: return null
+        }
+        if (mc.pathN != null) {
+            val s = solved.n[mc.pathN] ?: return null
+            out = out.replaceFirst("/n/${mc.pathN}", "/n/$s")
+        }
+        if (mc.pathSigKey != null && mc.pathSig != null) {
+            val s = solved.sig[mc.pathSig] ?: return null
+            out = out.replaceFirst("/${mc.pathSigKey}/${mc.pathSig}", "/signature/$s")
+        }
+        return out
+    }
+
+    private data class SolvedPlayerBundle(
+        val formats: Map<JsonElement, String>,
+        val hlsUrl: String?,
+        val dashUrl: String?,
+    )
+
+    private suspend fun solvePlayerWithEjs(
         playerResponse: JsonElement,
         script: WebViewJsChallengeSolver.TvPlayerScript,
-    ): Map<JsonElement, String> {
+    ): SolvedPlayerBundle {
         val sd = playerResponse["streamingData"]
         val allFormats = J.arr(sd["adaptiveFormats"]) + J.arr(sd["formats"])
         val challenges = allFormats.mapNotNull(::extractFormatChallenge)
-        val nList = challenges.mapNotNull { it.nChallenge }
-        val sigList = challenges.mapNotNull { it.sigChallenge }
+        val rawHls = J.str(sd["hlsManifestUrl"])?.takeIf { it.isNotBlank() }
+        val rawDash = J.str(sd["dashManifestUrl"])?.takeIf { it.isNotBlank() }
+        val hlsMc = rawHls?.let(::extractManifestChallenge)
+        val dashMc = rawDash?.let(::extractManifestChallenge)
+
+        val nList = buildList {
+            challenges.mapNotNullTo(this) { it.nChallenge }
+            hlsMc?.queryN?.let(this::add)
+            hlsMc?.pathN?.let(this::add)
+            dashMc?.queryN?.let(this::add)
+            dashMc?.pathN?.let(this::add)
+        }
+        val sigList = buildList {
+            challenges.mapNotNullTo(this) { it.sigChallenge }
+            hlsMc?.pathSig?.let(this::add)
+            dashMc?.pathSig?.let(this::add)
+        }
         val solved = if (nList.isEmpty() && sigList.isEmpty()) {
             WebViewJsChallengeSolver.SolvedChallenges()
         } else {
             WebViewJsChallengeSolver.solve(script, nList, sigList)
         }
-        return applySolvedChallenges(challenges, solved)
+        return SolvedPlayerBundle(
+            formats = applySolvedChallenges(challenges, solved),
+            hlsUrl = hlsMc?.let { applyManifestChallenge(it, solved) },
+            dashUrl = dashMc?.let { applyManifestChallenge(it, solved) },
+        )
     }
 
     private fun ensurePlayable(r: JsonElement, label: String) {
@@ -419,8 +526,63 @@ internal object AuthenticatedStreamExtractor {
         throw IOException("$label: $reason ($status)")
     }
 
+    private fun visitorData(): String? {
+        val now = System.currentTimeMillis()
+        cachedVisitor?.takeIf { now - it.second < VISITOR_TTL_MS }?.let { return it.first }
+        return runCatching {
+            val body = buildJsonObject {
+                putJsonObject("context") {
+                    putJsonObject("client") {
+                        put("clientName", "WEB")
+                        put("clientVersion", InnerTube.WEB_VERSION)
+                        put("hl", "en")
+                        put("gl", "US")
+                    }
+                }
+            }
+            val req = Request.Builder()
+                .url("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
+                .post(body.toString().toRequestBody(JSON_TYPE))
+                .header("Origin", ORIGIN)
+                .build()
+            Http.client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val r = InnerTube.parse(resp.body.string())
+                J.s(r, "/responseContext/visitorData")?.takeIf { it.isNotBlank() }?.also {
+                    cachedVisitor = it to now
+                }
+            }
+        }.getOrNull()
+    }
+
+    private suspend fun fetchVisionOsPlayer(videoId: String): JsonElement = withContext(Dispatchers.IO) {
+        val gl = InnerTube.resolveRegion(InnerTube.region, "")
+        val vd = visitorData()
+        val body = buildJsonObject {
+            put("videoId", videoId)
+            put("contentCheckOk", true)
+            put("racyCheckOk", true)
+            putJsonObject("context") {
+                putJsonObject("client") {
+                    put("clientName", "VISIONOS")
+                    put("clientVersion", VISION_VERSION)
+                    put("deviceMake", "Apple")
+                    put("deviceModel", "RealityDevice17,1")
+                    put("osName", "visionOS")
+                    put("osVersion", "26.5.23O471")
+                    put("userAgent", VISION_UA)
+                    put("hl", InnerTube.language)
+                    put("gl", gl)
+                    if (!vd.isNullOrBlank()) put("visitorData", vd)
+                }
+            }
+        }
+        postPlayer(body, VISION_UA, "101", VISION_VERSION, visitorData = vd)
+    }
+
     private suspend fun fetchAndroidVrPlayer(videoId: String): JsonElement = withContext(Dispatchers.IO) {
         val gl = InnerTube.resolveRegion(InnerTube.region, "")
+        val vd = visitorData()
         val body = buildJsonObject {
             put("videoId", videoId)
             put("contentCheckOk", true)
@@ -436,10 +598,11 @@ internal object AuthenticatedStreamExtractor {
                     put("androidSdkVersion", 32)
                     put("hl", InnerTube.language)
                     put("gl", gl)
+                    if (!vd.isNullOrBlank()) put("visitorData", vd)
                 }
             }
         }
-        postPlayer(body, ANDROID_VR_UA, "28", ANDROID_VR_VERSION)
+        postPlayer(body, ANDROID_VR_UA, "28", ANDROID_VR_VERSION, visitorData = vd)
     }
 
     private suspend fun fetchIosPlayer(videoId: String): JsonElement = withContext(Dispatchers.IO) {
@@ -466,6 +629,7 @@ internal object AuthenticatedStreamExtractor {
 
     private suspend fun fetchAndroidPlayer(videoId: String): JsonElement = withContext(Dispatchers.IO) {
         val gl = InnerTube.resolveRegion(InnerTube.region, "")
+        val vd = visitorData()
         val body = buildJsonObject {
             put("videoId", videoId)
             put("contentCheckOk", true)
@@ -479,10 +643,11 @@ internal object AuthenticatedStreamExtractor {
                     put("androidSdkVersion", 34)
                     put("hl", InnerTube.language)
                     put("gl", gl)
+                    if (!vd.isNullOrBlank()) put("visitorData", vd)
                 }
             }
         }
-        postPlayer(body, ANDROID_UA, "3", ANDROID_VERSION)
+        postPlayer(body, ANDROID_UA, "3", ANDROID_VERSION, visitorData = vd)
     }
 
     private suspend fun postPlayer(
@@ -491,6 +656,7 @@ internal object AuthenticatedStreamExtractor {
         clientId: String,
         clientVersion: String,
         bearerToken: String? = null,
+        visitorData: String? = null,
     ): JsonElement = withContext(Dispatchers.IO) {
         val req = Request.Builder()
             .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
@@ -499,7 +665,10 @@ internal object AuthenticatedStreamExtractor {
             .header("X-YouTube-Client-Name", clientId)
             .header("X-YouTube-Client-Version", clientVersion)
             .header("Origin", ORIGIN)
-            .apply { if (bearerToken != null) header("Authorization", "Bearer $bearerToken") }
+            .apply {
+                if (bearerToken != null) header("Authorization", "Bearer $bearerToken")
+                if (!visitorData.isNullOrBlank()) header("X-Goog-Visitor-Id", visitorData)
+            }
             .build()
         Http.client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IOException("player($clientId) answered HTTP ${resp.code}")
@@ -689,6 +858,8 @@ internal object AuthenticatedStreamExtractor {
         videoId: String,
         player: JsonElement,
         next: JsonObject?,
+        hlsUrlOverride: String? = null,
+        dashUrlOverride: String? = null,
         unlockUrl: (JsonElement) -> String?,
     ): VideoDetails {
         val vd = player["videoDetails"]
@@ -772,8 +943,8 @@ internal object AuthenticatedStreamExtractor {
             emptyList()
         }
 
-        val hlsUrl = J.str(sd["hlsManifestUrl"])?.takeIf { it.isNotBlank() }
-        val dashUrl = J.str(sd["dashManifestUrl"])?.takeIf { it.isNotBlank() }
+        val hlsUrl = hlsUrlOverride ?: J.str(sd["hlsManifestUrl"])?.takeIf { it.isNotBlank() }
+        val dashUrl = dashUrlOverride ?: J.str(sd["dashManifestUrl"])?.takeIf { it.isNotBlank() }
 
         return VideoDetails(
             id = videoId,

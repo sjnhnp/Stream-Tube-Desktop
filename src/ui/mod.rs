@@ -482,7 +482,26 @@ pub fn friendly_error(err: &str) -> String {
         Some(s) if s >= 500 => return tf!("YouTube had a problem (HTTP {0}). Try again.", s),
         _ => {}
     }
-    if ["dns", "timed out", "timeout", "connect", "network", "resolve"].iter().any(|k| lower.contains(k)) {
+    if crate::api::streams::verification_requested(&lower) {
+        return t("YouTube requested verification before providing a video stream.").into();
+    }
+    if [
+        "dns",
+        "timed out",
+        "timeout",
+        "connection",
+        "failed to connect",
+        "couldn't connect",
+        "could not connect",
+        "connect error",
+        "connect refused",
+        "connect timed out",
+        "network",
+        "resolve",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+    {
         return t("Couldn't reach YouTube. Check your connection.").into();
     }
     if lower.contains("recording is not available") {

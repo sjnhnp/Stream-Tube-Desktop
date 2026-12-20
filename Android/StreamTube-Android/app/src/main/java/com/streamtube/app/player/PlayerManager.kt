@@ -565,6 +565,8 @@ class PlayerManager(
             name.contains("Geographic") -> "This video isn't available in your country."
             name.contains("ReCaptcha") || msg.contains("bot", true) -> "YouTube asked to confirm you're not a bot. Sign in with a code in Settings › Account, or try another proxy node."
             name.contains("ContentNotAvailable") -> msg.ifBlank { "This video is unavailable." }
+            e is com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.LiveManifestMissingException ->
+                "This live stream needs a browser cookie sign-in or another proxy node (TV sign-in didn't provide a live HLS/DASH manifest)."
             e is java.io.IOException -> "Couldn't reach YouTube. Check your connection."
             else -> msg.ifBlank { "Something went wrong loading this video." }
         }

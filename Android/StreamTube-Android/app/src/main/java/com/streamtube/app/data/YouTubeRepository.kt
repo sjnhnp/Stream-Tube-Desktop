@@ -202,6 +202,8 @@ class YouTubeRepository(
                 }
             } catch (ae: kotlinx.coroutines.CancellationException) {
                 throw ae
+            } catch (ae: com.streamtube.app.data.innertube.AuthenticatedStreamExtractor.LiveManifestMissingException) {
+                throw ae
             } catch (_: Exception) {
                 throw e
             }
