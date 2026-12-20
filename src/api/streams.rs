@@ -144,6 +144,48 @@ fn resolve_once(video_id: &str) -> Result<StreamInfo> {
     with_sign_in_fallback(video_id, res)
 }
 
+fn extract_manifest_n(url: &str) -> Option<(String, bool)> {
+    if let Some(idx) = url.find("/n/") {
+        let rest = &url[idx + 3..];
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let val = &rest[..end];
+        if !val.is_empty() {
+            return Some((val.to_string(), true));
+        }
+    }
+    let parsed = Url::parse(url).ok()?;
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == "n")
+        .map(|(_, v)| v.into_owned())
+        .filter(|v| !v.is_empty())
+        .map(|v| (v, false))
+}
+
+fn apply_manifest_n(url: &str, challenge: &str, is_path: bool, solved: &str) -> Option<String> {
+    if is_path {
+        let needle = format!("/n/{challenge}");
+        let pos = url.find(&needle)?;
+        let after = pos + needle.len();
+        if !url.as_bytes().get(after).is_none_or(|&b| matches!(b, b'/' | b'?' | b'#')) {
+            return None;
+        }
+        let mut out = String::with_capacity(url.len() + solved.len());
+        out.push_str(&url[..pos]);
+        out.push_str("/n/");
+        out.push_str(solved);
+        out.push_str(&url[after..]);
+        return Some(out);
+    }
+    let mut parsed = Url::parse(url).ok()?;
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, val)| if k == "n" { (k.into_owned(), solved.to_string()) } else { (k.into_owned(), val.into_owned()) })
+        .collect();
+    parsed.query_pairs_mut().clear().extend_pairs(pairs);
+    Some(parsed.to_string())
+}
+
 /// Signed-in WEB `/player` lookup for live streams and post-live DVR recordings
 /// when TV sign-in omits `hlsManifestUrl` and anonymous `visionOS`/`iOS` are
 /// blocked by an IP bot check (or `yt-dlp` only yields `http_dash_segments`).
@@ -151,7 +193,8 @@ fn web_live(video_id: &str) -> Result<StreamInfo> {
     if !crate::api::web::connected() {
         return Err(anyhow!("browser sign-in not connected"));
     }
-    let sts = crate::api::jsc::player().ok().and_then(|p| p.sts);
+    let player = crate::api::jsc::player().ok();
+    let sts = player.as_ref().and_then(|p| p.sts);
     let mut body = json!({
         "videoId": video_id,
         "contentCheckOk": true,
@@ -170,7 +213,19 @@ fn web_live(video_id: &str) -> Result<StreamInfo> {
         return Err(err);
     }
     let mut info = parse_player(&r);
-    let hls = info.hls_url.clone().ok_or_else(|| anyhow!("Web (signed in): no HLS manifest"))?;
+    let mut hls = info.hls_url.clone().ok_or_else(|| anyhow!("Web (signed in): no HLS manifest"))?;
+    // Unlock the `n` throttling parameter on WEB HLS manifests while leaving
+    // already-signed `/sig/` untouched; otherwise master/variant playlists return
+    // 200 but every `seg.ts` segment answers HTTP 403.
+    if let Some((challenge, is_path)) = extract_manifest_n(&hls) {
+        let p = player.as_ref().ok_or_else(|| anyhow!("Web (signed in): player script unavailable for HLS manifest"))?;
+        let solved = crate::api::jsc::solve(p, std::slice::from_ref(&challenge), &[])
+            .map_err(|e| anyhow!("Web (signed in): {e}"))?;
+        let value = solved.n.get(&challenge).ok_or_else(|| anyhow!("Web (signed in): failed to solve HLS n parameter"))?;
+        hls = apply_manifest_n(&hls, &challenge, is_path, value)
+            .ok_or_else(|| anyhow!("Web (signed in): failed to rewrite HLS n parameter"))?;
+        info.hls_url = Some(hls.clone());
+    }
     // Populate HLS quality variants and audio renditions (supports both live and post_live DVR).
     info.audio.clear();
     info.muxed.clear();
@@ -2092,5 +2147,29 @@ mod playability_tests {
             ytdlp_empty_reason(bot),
             Some("WARNING: [youtube] abc: Sign in to confirm you're not a bot")
         );
+    }
+
+    #[test]
+    fn rewrites_only_hls_manifest_n_parameter_and_preserves_sig() {
+        use super::{apply_manifest_n, extract_manifest_n};
+        let path_url = "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1/n/OnwtWZs9ru5edqAY/sig/VALID_SIG/playlist/index.m3u8";
+        let (chal, is_path) = extract_manifest_n(path_url).unwrap();
+        assert_eq!(chal, "OnwtWZs9ru5edqAY");
+        assert!(is_path);
+        assert_eq!(
+            apply_manifest_n(path_url, &chal, is_path, "h3bQQ3h7DWDqfg").as_deref(),
+            Some("https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1/n/h3bQQ3h7DWDqfg/sig/VALID_SIG/playlist/index.m3u8")
+        );
+
+        let query_url = "https://manifest.googlevideo.com/api/manifest/hls_variant?n=raw_n&itag=96";
+        let (qchal, q_is_path) = extract_manifest_n(query_url).unwrap();
+        assert_eq!(qchal, "raw_n");
+        assert!(!q_is_path);
+        let rewritten = apply_manifest_n(query_url, &qchal, q_is_path, "solved_n").unwrap();
+        assert!(rewritten.contains("n=solved_n"));
+        assert!(rewritten.contains("itag=96"));
+
+        let no_n = "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1/sig/VALID_SIG/playlist/index.m3u8";
+        assert!(extract_manifest_n(no_n).is_none());
     }
 }
