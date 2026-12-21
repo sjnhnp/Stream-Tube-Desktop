@@ -18,8 +18,28 @@ fn web_context() -> Value {
     json!({ "client": { "clientName": "WEB", "clientVersion": WEB_VERSION, "hl": hl, "gl": gl } })
 }
 
+fn is_sorry_403(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("http 403") && (lower.contains("<title>sorry") || lower.contains("/sorry/"))
+}
+
 pub fn call(endpoint: &str, body: Value) -> Result<Value> {
-    call_with_context(endpoint, body, web_context())
+    // Some shared proxy IPs trigger Google's `HTTP 403 <title>Sorry...</title>` on anonymous
+    // `/next` (and occasionally `browse`/`search`), while the same request with browser cookies
+    // succeeds with HTTP 200. Only retry read-only endpoints, and only when not in Incognito
+    // (`web::connected()` already enforces that).
+    let retry_body = (matches!(endpoint, "next" | "browse" | "search") && super::web::connected())
+        .then(|| body.clone());
+    let res = call_with_context(endpoint, body, web_context());
+    match (res, retry_body) {
+        (Err(e), Some(body)) if is_sorry_403(&format!("{e:#}")) => {
+            if crate::perf::on() {
+                eprintln!("[innertube] {endpoint} hit Sorry 403 anonymously; retrying with browser session");
+            }
+            super::web::web_call(endpoint, body).or(Err(e))
+        }
+        (other, _) => other,
+    }
 }
 
 fn call_with_context(endpoint: &str, mut body: Value, context: Value) -> Result<Value> {
@@ -2402,6 +2422,16 @@ mod channel_tab_tests {
         for k in ["featured", "videos", "shorts", "playlists"] {
             assert!(kinds.iter().any(|(_, kind)| kind == k), "no {k} tab in {kinds:?}");
         }
+    }
+
+    #[test]
+    fn detects_google_sorry_403_html_only() {
+        use super::is_sorry_403;
+        let sorry = r#"HTTP 403: <html><head><meta http-equiv="content-type" content="text/html; charset=utf-8"/><title>Sorry...</title></head><body>G</body></html>"#;
+        assert!(is_sorry_403(sorry));
+        assert!(is_sorry_403("HTTP 403: redirected to https://www.google.com/sorry/index"));
+        assert!(!is_sorry_403("HTTP 403: {\"error\":{\"message\":\"Forbidden\"}}"));
+        assert!(!is_sorry_403("HTTP 404: <title>Sorry...</title>"));
     }
 }
 
