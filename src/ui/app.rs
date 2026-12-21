@@ -8,6 +8,7 @@ use crate::player::controller::{KeyboardFeedback, Player, new_tab_player, player
 use crate::player::view::PlayerView;
 use crate::store;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 
 // ───────────────────────── routes ─────────────────────────
 
@@ -1442,6 +1443,7 @@ pub struct AppView {
     drawer_open: bool,
     /// sidebar subscriptions list: all channels instead of the first few
     subs_expanded: bool,
+    sidebar_scroll: ScrollHandle,
     /// downloads dropdown under the topbar button
     dl_panel: bool,
     _subs: Vec<Subscription>,
@@ -1828,6 +1830,7 @@ impl AppView {
             rebuild_page: false,
             drawer_open: false,
             subs_expanded: false,
+            sidebar_scroll: ScrollHandle::new(),
             dl_panel: false,
             space_down: false,
             _subs: subs,
@@ -4048,15 +4051,14 @@ impl AppView {
 
         let mut col = div()
             .id("sidebar")
+            .size_full()
             .flex()
             .flex_col()
-            .flex_none()
-            .w(px(232.))
-            .h_full()
             .px_2()
             .pt_1()
             .pb_4()
             .overflow_y_scroll()
+            .track_scroll(&self.sidebar_scroll)
             .child(entry("s-home", "house", "Home", Route::Home, route == Route::Home, cx))
             .when(!s.hide_shorts, |d| d.child(entry("s-shorts", "zap", "Shorts", Route::Shorts(None), matches!(route, Route::Shorts(_)), cx)))
             .child(entry("s-subs", "tv", "Subscriptions", Route::Subscriptions, route == Route::Subscriptions, cx))
@@ -4102,6 +4104,45 @@ impl AppView {
 
         if !subs.is_empty() {
             const SHOWN: usize = 7;
+            let can_toggle = subs.len() > SHOWN;
+            let expanded = self.subs_expanded;
+            let mut header_actions = div().flex().items_center().gap_1();
+            if expanded && can_toggle {
+                header_actions = header_actions.child(
+                    div()
+                        .id("s-subs-collapse")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(24.))
+                        .h(px(24.))
+                        .rounded_md()
+                        .text_color(p.text2)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.hover).text_color(p.text))
+                        .child(icon("chevron-up").size_4())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.subs_expanded = false;
+                            this.sidebar_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        })),
+                );
+            }
+            header_actions = header_actions.child(Self::bind_sidebar_nav(
+                div()
+                    .id("s-manage")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .text_xs()
+                    .text_color(p.text2)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(p.hover).text_color(p.text))
+                    .child(t("Manage")),
+                Route::Channels,
+                None,
+                cx,
+            ));
             col = col.child(sep()).child(
                 div()
                     .flex()
@@ -4109,23 +4150,24 @@ impl AppView {
                     .justify_between()
                     .pr_1()
                     .child(heading("Subscriptions"))
-                    .child(Self::bind_sidebar_nav(
-                        div()
-                            .id("s-manage")
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .text_xs()
-                            .text_color(p.text2)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.hover).text_color(p.text))
-                            .child(t("Manage")),
-                        Route::Channels,
-                        None,
-                        cx,
-                    )),
+                    .child(header_actions),
             );
-            let n = if self.subs_expanded { subs.len() } else { subs.len().min(SHOWN) };
+            if expanded && can_toggle {
+                col = col.child(
+                    row(
+                        "s-subs-fewer-top".into(),
+                        icon("chevron-up").size_5().text_color(p.text).into_any_element(),
+                        t("Show fewer").into(),
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.subs_expanded = false;
+                        this.sidebar_scroll.set_offset(point(px(0.), px(0.)));
+                        cx.notify();
+                    })),
+                );
+            }
+            let n = if expanded { subs.len() } else { subs.len().min(SHOWN) };
             for sub in subs.iter().take(n) {
                 let cid = sub.channel_id.clone();
                 let active = route == Route::Channel(cid.clone());
@@ -4136,8 +4178,7 @@ impl AppView {
                     cx,
                 ));
             }
-            if subs.len() > SHOWN {
-                let expanded = self.subs_expanded;
+            if can_toggle {
                 col = col.child(
                     row(
                         "s-subs-more".into(),
@@ -4147,6 +4188,9 @@ impl AppView {
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.subs_expanded ^= true;
+                        if !this.subs_expanded {
+                            this.sidebar_scroll.set_offset(point(px(0.), px(0.)));
+                        }
                         cx.notify();
                     })),
                 );
@@ -4168,7 +4212,24 @@ impl AppView {
         col = col
             .child(sep())
             .child(entry("s-set", "settings", "Settings", Route::Settings, route == Route::Settings, cx));
-        col.into_any_element()
+        let scrollbar_mode = if s.always_scrollbars { ScrollbarMode::Always } else { ScrollbarMode::Hover };
+        div()
+            .id("sidebar-wrap")
+            .relative()
+            .flex_none()
+            .w(px(232.))
+            .h_full()
+            .overflow_hidden()
+            .child(col)
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::vertical(&self.sidebar_scroll)
+                        .id("sidebar-scrollbar")
+                        .mode(scrollbar_mode)
+                        .viewport_from_layout(),
+                ),
+            )
+            .into_any_element()
     }
 
     /// The sidebar as a slide-over (watch pages and narrow windows).
