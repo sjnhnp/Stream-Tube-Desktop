@@ -300,7 +300,7 @@ fn active_session() -> Option<Arc<Session>> {
 
 pub(super) fn if_disconnected<T>(f: impl FnOnce() -> T) -> Option<T> {
     let active = session().lock();
-    active.is_none().then(f)
+    (active.is_none() || EXPIRED.load(std::sync::atomic::Ordering::SeqCst)).then(f)
 }
 
 #[derive(Clone)]
@@ -308,6 +308,9 @@ pub(super) struct HistorySession(Arc<Session>);
 
 impl HistorySession {
     pub(super) fn current() -> Option<Self> {
+        if EXPIRED.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
         active_session().map(Self)
     }
 
@@ -316,7 +319,7 @@ impl HistorySession {
     }
 
     pub(super) fn if_current<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
-        if crate::incognito::active() {
+        if crate::incognito::active() || EXPIRED.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
         }
         let active = session().lock();
