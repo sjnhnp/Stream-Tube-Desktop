@@ -310,25 +310,54 @@ fn solved_cache() -> &'static SolvedCache {
     C.get_or_init(Default::default)
 }
 
-/// Wraps `lib` and `core` so both pre-0.9.0 Rollup bundles and 0.9.0+ esbuild bundles
-/// (which wrap `lib` under `lib.lib`, call `require("meriyah"|"astring")`, and export
-/// `jsc.default`) work across Node.js, Deno, and embedded QuickJS.
-fn build_program(lib_js: &str, core_js: &str, data_json: &str) -> String {
-    format!(
-        "{lib_js}\n\
-         Object.assign(globalThis, lib);\n\
-         if (lib && !lib.meriyah && lib.lib) {{ Object.assign(globalThis, lib.lib); }}\n\
-         var __st_req = typeof require === \"function\" ? require : undefined;\n\
-         var require = function(m) {{\n\
-           if (lib && typeof lib === \"object\" && Object.prototype.hasOwnProperty.call(lib, m)) return lib[m];\n\
-           if (Object.prototype.hasOwnProperty.call(globalThis, m)) return globalThis[m];\n\
-           if (__st_req) return __st_req(m);\n\
-           throw new Error(\"Cannot find module \" + m);\n\
-         }};\n\
-         {core_js}\n\
-         var __st_jsc = typeof jsc === \"function\" ? jsc : jsc.default;\n\
-         console.log(JSON.stringify(__st_jsc({data_json})));\n"
-    )
+/// The built-in QuickJS has no `structuredClone`, which the solver copies syntax trees with.
+const STRUCTURED_CLONE: &str = r#"
+if (typeof structuredClone === 'undefined') {
+  globalThis.structuredClone = (root) => {
+    const seen = new Map();
+    const copy = (v) => {
+      if (typeof v === 'function' || typeof v === 'symbol') throw new TypeError('value could not be cloned');
+      if (v === null || typeof v !== 'object') return v;
+      if (seen.has(v)) return seen.get(v);
+      if (v instanceof RegExp) return new RegExp(v.source, v.flags);
+      if (v instanceof Date) return new Date(v.getTime());
+      let out;
+      if (v instanceof Map) { seen.set(v, out = new Map()); v.forEach((x, k) => out.set(copy(k), copy(x))); return out; }
+      if (v instanceof Set) { seen.set(v, out = new Set()); v.forEach((x) => out.add(copy(x))); return out; }
+      seen.set(v, out = Array.isArray(v) ? new Array(v.length) : {});
+      for (const k of Object.keys(v)) out[k] = copy(v[k]);
+      return out;
+    };
+    return copy(root);
+  };
+}
+"#;
+
+/// The program handed to a runtime. Current EJS releases resolve `meriyah` and
+/// `astring` through `require` (sometimes nested under `lib.lib`) and export
+/// `jsc` as `{ default: fn }`; older ones expose the modules on `globalThis` and
+/// export a function directly. The shim covers both across Node.js, Deno, and
+/// embedded QuickJS, and falls back to any existing `require` when available.
+fn solver_program(lib: &str, core: &str, data: &Value) -> Result<String> {
+    let mut program = String::from(STRUCTURED_CLONE);
+    program.push_str(lib);
+    program.push_str("\nObject.assign(globalThis, lib);\n");
+    program.push_str("if (lib && !lib.meriyah && lib.lib) { Object.assign(globalThis, lib.lib); }\n");
+    program.push_str(
+        "var __st_req = typeof require === 'function' ? require : undefined;\n\
+         var require = function(name) {\n\
+           if (lib && typeof lib === 'object' && Object.prototype.hasOwnProperty.call(lib, name)) return lib[name];\n\
+           if (globalThis.lib && globalThis.lib[name]) return globalThis.lib[name];\n\
+           if (Object.prototype.hasOwnProperty.call(globalThis, name)) return globalThis[name];\n\
+           if (__st_req) return __st_req(name);\n\
+           throw new Error('Cannot find module ' + name);\n\
+         };\n",
+    );
+    program.push_str(core);
+    program.push_str("\nvar __jsc = typeof jsc === 'function' ? jsc : jsc.default;\nconsole.log(JSON.stringify(__jsc(");
+    program.push_str(&serde_json::to_string(data)?);
+    program.push_str(")));\n");
+    Ok(program)
 }
 
 /// Solves `n` and signature challenges against the given player. Results are
@@ -383,7 +412,7 @@ pub fn solve(player: &Player, n: &[String], sig: &[String]) -> Result<Solved> {
         requests.push(json!({ "type": "sig", "challenges": todo_sig }));
     }
     let data = json!({ "type": "player", "player": player.js, "requests": requests, "output_preprocessed": false });
-    let program = build_program(&scripts.0, &scripts.1, &serde_json::to_string(&data)?);
+    let program = solver_program(&scripts.0, &scripts.1, &data)?;
     let t = Instant::now();
     let stdout = run(&rt, program)?;
     let v: Value = serde_json::from_str(stdout.trim()).context("solver output is not JSON")?;
@@ -548,12 +577,34 @@ mod tests {
     }
 
     #[test]
-    fn embedded_engine_runs_ejs_090_style_bundle() {
-        let fake_lib = "var lib = { lib: { meriyah: { parse: function(s) { return s + ':p'; } }, astring: { generate: function(s) { return s + ':g'; } } } };";
-        let fake_core = "var jsc = { default: function(d) { return { ok: true, m: require('meriyah').parse(d.x), a: require('astring').generate(d.x) }; } };";
-        let prog = build_program(fake_lib, fake_core, r#"{"x":"v"}"#);
-        let out = run_embedded(prog).unwrap();
-        assert_eq!(out.trim(), r#"{"ok":true,"m":"v:p","a":"v:g"}"#);
+    fn solver_program_shims_modules_and_unwraps_the_default_export() {
+        let lib = "var lib = { lib: { meriyah: { parse: (value) => 'parsed:' + value }, astring: {} } };";
+        let core = "var jsc = (() => { const parser = require('meriyah'); return { default: (data) => ({ type: 'result', data: parser.parse(data.x) }) }; })();";
+        let program = solver_program(lib, core, &json!({ "x": 1 })).unwrap();
+        let out = run_embedded(program).unwrap();
+        let v: Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(v["type"], "result");
+        assert_eq!(v["data"], "parsed:1");
+    }
+
+    #[test]
+    fn the_built_in_engine_can_clone_syntax_trees() {
+        let core = "var jsc = () => { const a = { list: [1, , { re: /x/gi }], big: 5n }; a.self = a; const b = structuredClone(a); \
+                    b.list[2].re.lastIndex = 9; b.list[0] = 2; \
+                    return [b.self === b, a.list[0], b.list.length, 1 in b.list, b.list[2].re.flags, a.list[2].re.lastIndex, b.big === 5n]; };";
+        let out = run_embedded(solver_program("var lib = {};", core, &json!({})).unwrap()).unwrap();
+        assert_eq!(out.trim(), r#"[true,1,3,false,"gi",0,true]"#);
+    }
+
+    #[test]
+    fn solver_program_keeps_a_function_export() {
+        let lib = "var lib = { meriyah: { parse: (value) => 'old:' + value }, astring: {} };";
+        let core = "var jsc = (data) => ({ type: 'result', data: require('meriyah').parse(data.x) });";
+        let program = solver_program(lib, core, &json!({ "x": 1 })).unwrap();
+        let out = run_embedded(program).unwrap();
+        let v: Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(v["type"], "result");
+        assert_eq!(v["data"], "old:1");
     }
 
     #[test]
@@ -573,7 +624,7 @@ mod tests {
         let p = player().unwrap();
         let scripts = scripts().unwrap();
         let data = json!({ "type": "player", "player": p.js, "requests": [{ "type": "n", "challenges": ["Ah-_xXRqTGCumKp9a"] }], "output_preprocessed": false });
-        let program = build_program(&scripts.0, &scripts.1, &data.to_string());
+        let program = solver_program(&scripts.0, &scripts.1, &data).unwrap();
         let t = Instant::now();
         let out = run_embedded(program).unwrap();
         println!("{out} in {:?}", t.elapsed());

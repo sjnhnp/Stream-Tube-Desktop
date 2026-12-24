@@ -1,10 +1,10 @@
 ; Stream Tube installer (Inno Setup 6)
-; Build:  ISCC.exe /DAppVersion=1.0.7 /DAppArch=x64 installer\streamtube.iss
-;         ISCC.exe /DAppVersion=1.0.7 /DAppArch=arm64 installer\streamtube.iss
+; Build:  ISCC.exe /DAppVersion=1.2.0 /DAppArch=x64 installer\streamtube.iss
+;         ISCC.exe /DAppVersion=1.2.0 /DAppArch=arm64 installer\streamtube.iss
 ; Needs a release build in target\release and libmpv-2.dll in third_party\mpv.
 
 #ifndef AppVersion
-  #define AppVersion "1.0.7"
+  #define AppVersion "1.2.0"
 #endif
 #ifndef AppArch
   #define AppArch "x64"
