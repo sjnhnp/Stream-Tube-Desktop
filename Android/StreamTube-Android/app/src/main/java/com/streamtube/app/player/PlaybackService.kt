@@ -16,7 +16,7 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
-import com.streamtube.app.MainActivity
+import com.streamtube.app.StreamTubeActivity
 import com.streamtube.app.StreamTubeApp
 import com.streamtube.app.data.net.Http
 import com.streamtube.app.util.DeviceProfile
@@ -35,9 +35,9 @@ class PlaybackService : MediaSessionService() {
         val forwarding = QueuePlayer(manager.player, manager)
         val open = PendingIntent.getActivity(
             this, 0,
-            Intent(this, MainActivity::class.java)
+            Intent(this, StreamTubeActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                .putExtra(MainActivity.EXTRA_OPEN_PLAYER, true),
+                .putExtra(StreamTubeActivity.EXTRA_OPEN_PLAYER, true),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         session = MediaSession.Builder(this, forwarding)

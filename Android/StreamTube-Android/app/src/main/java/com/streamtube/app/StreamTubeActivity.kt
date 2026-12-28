@@ -36,7 +36,7 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 
-class MainActivity : ComponentActivity(), ActivityHooks {
+class StreamTubeActivity : ComponentActivity(), ActivityHooks {
     private val container get() = (application as StreamTubeApp).container
     private val links = MutableSharedFlow<String>(replay = 1, extraBufferCapacity = 4)
     private val openPlayerChannel = Channel<Unit>(Channel.BUFFERED)
@@ -64,6 +64,8 @@ class MainActivity : ComponentActivity(), ActivityHooks {
     private var everPortrait = false
     private var pipSourceRect: android.graphics.Rect? = null
 
+    override val isInPictureInPicture: Boolean get() = pip
+
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             updatePipParams()
@@ -71,8 +73,6 @@ class MainActivity : ComponentActivity(), ActivityHooks {
         }
         override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) = updatePipParams()
     }
-
-    override val isInPictureInPicture: Boolean get() = pip
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -120,6 +120,10 @@ class MainActivity : ComponentActivity(), ActivityHooks {
 
     // --------------------------------------------------------------- fullscreen
 
+    private fun setOrientationSafe(orientation: Int) {
+        runCatching { requestedOrientation = orientation }
+    }
+
     override fun setFullscreen(on: Boolean, portraitVideo: Boolean) {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         orientationListener?.disable()
@@ -132,7 +136,7 @@ class MainActivity : ComponentActivity(), ActivityHooks {
             controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
             if (!portraitVideo && allowRotate) {
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                setOrientationSafe(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE)
                 if (autoRotateOn()) {
                     val exit = RotationExit(naturalLandscape(), startArmed = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE)
                     exitListener = object : OrientationEventListener(this) {
@@ -158,21 +162,23 @@ class MainActivity : ComponentActivity(), ActivityHooks {
             // with fullscreenRotate off also skip portrait locking.
             val tablet = resources.configuration.smallestScreenWidthDp >= 600
             if (tablet || !allowRotate) {
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                // Skip the portrait step unconditionally: the configuration may still
+                // report landscape here, and waiting for an upright tablet never ends.
+                setOrientationSafe(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
             } else if (fullscreen && resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
                 // Back to portrait now; follow the sensor again once the phone is held upright,
                 // so it doesn't flip straight back into fullscreen.
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+                setOrientationSafe(ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT)
                 orientationListener = object : OrientationEventListener(this) {
                     override fun onOrientationChanged(o: Int) {
                         if (o != ORIENTATION_UNKNOWN && (o <= 25 || o >= 335)) {
-                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                            setOrientationSafe(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
                             disable()
                         }
                     }
-                }.also { if (it.canDetectOrientation()) it.enable() else requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED }
+                }.also { if (it.canDetectOrientation()) it.enable() else setOrientationSafe(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) }
             } else {
-                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                setOrientationSafe(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
             }
         }
         fullscreen = on
@@ -246,6 +252,7 @@ class MainActivity : ComponentActivity(), ActivityHooks {
         if (isInPictureInPictureMode) {
             pipExitPendingResume = false
             container.player.inPictureInPicture = true
+            updateAppIcon()
         } else if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) || isFinishing) {
             // Standard Android 8-16 PiP dismiss path (X / drag-to-dismiss): Activity is already
             // stopped or finishing rather than expanding back to foreground.
@@ -295,12 +302,15 @@ class MainActivity : ComponentActivity(), ActivityHooks {
         exitPending = false
     }
 
+    // Launchers redraw the app's icon when it changes: do it as the app leaves the screen,
+    // which with a video in picture-in-picture isn't a stop.
     override fun onStop() {
         super.onStop()
         if (pipExitPendingResume) {
             pipExitPendingResume = false
             if (container.isPlayerInitialized()) container.player.onPipDismissed()
         }
+        if (!isChangingConfigurations) updateAppIcon()
     }
 
     override fun onResume() {
@@ -324,14 +334,17 @@ class MainActivity : ComponentActivity(), ActivityHooks {
         return landscape != turned
     }
 
+    private fun updateAppIcon() = AppIcon.apply(this, container.settings.current.iconAccent)
+
     override fun onDestroy() {
         if (pip || pipExitPendingResume) {
             pip = false
             pipExitPendingResume = false
             if (container.isPlayerInitialized()) container.player.onPipDismissed()
         }
-        container.player.player.removeListener(playerListener)
         runCatching { unregisterReceiver(pipReceiver) }
+        // the player outlives this screen, and would keep it in memory
+        container.player.player.removeListener(playerListener)
         orientationListener?.disable()
         exitListener?.disable()
         super.onDestroy()

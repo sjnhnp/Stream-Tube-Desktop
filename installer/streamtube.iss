@@ -1,10 +1,10 @@
 ; Stream Tube installer (Inno Setup 6)
-; Build:  ISCC.exe /DAppVersion=1.2.0 /DAppArch=x64 installer\streamtube.iss
-;         ISCC.exe /DAppVersion=1.2.0 /DAppArch=arm64 installer\streamtube.iss
+; Build:  ISCC.exe /DAppVersion=1.2.5 /DAppArch=x64 installer\streamtube.iss
+;         ISCC.exe /DAppVersion=1.2.5 /DAppArch=arm64 installer\streamtube.iss
 ; Needs a release build in target\release and libmpv-2.dll in third_party\mpv.
 
 #ifndef AppVersion
-  #define AppVersion "1.2.0"
+  #define AppVersion "1.2.5"
 #endif
 #ifndef AppArch
   #define AppArch "x64"
@@ -68,9 +68,11 @@ Source: "{#Root}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ign
 Source: "{#Root}\README.md"; DestDir: "{app}"; Flags: ignoreversion; Check: IsPortableUpdate
 
 [Icons]
-Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; Check: not IsPortableUpdate
+; an update leaves working shortcuts alone: rewriting them put back the default icon in
+; place of the accent colour's (see src/ui/app_icon.rs)
+Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; Check: NeedsShortcut('{group}\{#AppName}.lnk')
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"; Check: not IsPortableUpdate
-Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon; Check: not IsPortableUpdate
+Name: "{userdesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopicon; Check: NeedsShortcut('{userdesktop}\{#AppName}.lnk')
 
 [Registry]
 ; streamtube:// links (used by the browser userscript) open the app
@@ -94,6 +96,23 @@ Type: dirifempty; Name: "{app}"
 function IsPortableUpdate: Boolean;
 begin
   Result := ExpandConstant('{param:PORTABLEUPDATE|0}') = '1';
+end;
+
+function NeedsShortcut(Link: String): Boolean;
+var
+  Shell, Shortcut: Variant;
+begin
+  Result := not IsPortableUpdate;
+  Link := ExpandConstant(Link);
+  if not Result or not FileExists(Link) then
+    Exit;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Shortcut := Shell.CreateShortcut(Link);
+    Result := CompareText(Shortcut.TargetPath, ExpandConstant('{app}\{#AppExe}')) <> 0;
+  except
+    Result := True;
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

@@ -40,7 +40,7 @@ import androidx.compose.material.icons.outlined.Tv
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
+import com.streamtube.app.ui.components.Spinner
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -187,12 +187,12 @@ private fun SignedOut(onWebSignIn: () -> Unit, onCode: () -> Unit, onImportCooki
         }
         Spacer(Modifier.height(10.dp))
         OutlinedButton(onClick = onCode, enabled = !busy, modifier = Modifier.fillMaxWidth().height(48.dp), shape = RoundedCornerShape(24.dp)) {
-            if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(Icons.Outlined.Tv, null, Modifier.size(20.dp))
+            if (busy) Spinner(Modifier.size(18.dp), strokeWidth = 2.dp) else Icon(Icons.Outlined.Tv, null, Modifier.size(20.dp))
             Spacer(Modifier.width(10.dp)); Text("Sign in with a code")
         }
         Spacer(Modifier.height(8.dp))
         TextButton(onClick = onImportCookies, enabled = !importingCookies) {
-            if (importingCookies) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp) else Icon(Icons.Outlined.UploadFile, null, Modifier.size(18.dp))
+            if (importingCookies) Spinner(Modifier.size(16.dp), strokeWidth = 2.dp) else Icon(Icons.Outlined.UploadFile, null, Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp)); Text("Import cookies.txt")
         }
         Spacer(Modifier.height(20.dp))
@@ -273,7 +273,7 @@ private fun CodeSignIn(dc: DeviceCode, onCancel: () -> Unit, onApproved: (Accoun
         Spacer(Modifier.height(24.dp))
         if (error == null) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                Spinner(Modifier.size(16.dp), strokeWidth = 2.dp)
                 Spacer(Modifier.width(10.dp))
                 Text("Waiting for you to approve…", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

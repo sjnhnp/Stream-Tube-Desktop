@@ -37,8 +37,8 @@ android {
         applicationId = "com.streamtube.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 8
-        versionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.2.4"
+        versionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: 9
+        versionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "1.2.5"
         vectorDrawables { useSupportLibrary = true }
     }
 

@@ -31,16 +31,25 @@ fn playback_error_message(error: &str) -> String {
     let is_verification = (lower.contains("sign in to confirm") && (lower.contains("not a bot") || lower.contains("your age")))
         || crate::api::streams::verification_requested(&lower);
     if is_verification {
-        let msg = if crate::incognito::active() {
-            "YouTube blocked anonymous playback for this video. Turn off Incognito to play it with your account."
-        } else if crate::api::web::connected() {
-            "YouTube requested verification before providing a video stream."
-        } else if crate::api::auth::signed_in() {
-            "YouTube requested verification again when opening this video with your account."
+        if crate::incognito::active() {
+            return crate::i18n::t("YouTube blocked anonymous playback for this video. Turn off Incognito to play it with your account.").into();
+        }
+        if crate::api::web::connected() {
+            return crate::i18n::t("YouTube requested verification before providing a video stream.").into();
+        }
+        if crate::api::auth::signed_in() {
+            return crate::i18n::t("YouTube requested verification again when opening this video with your account.").into();
+        }
+        let tried = crate::api::streams::attempted_clients(error);
+        return if tried.is_empty() {
+            crate::i18n::t("YouTube blocked anonymous playback for this video. Try another network or VPN server, change Playback client in Settings, install or update yt-dlp, or connect “YouTube watch history” to play it with your account.").into()
         } else {
-            "YouTube blocked anonymous playback for this video. Connect “YouTube watch history” in Settings to play it with your account, or try another network."
+            tf!(
+                "YouTube blocked anonymous playback for this video after trying {0}. Try another network or VPN server, change Playback client in Settings, install or update yt-dlp, or connect “YouTube watch history” to play it with your account.",
+                tried.join(", ")
+            )
+            .into()
         };
-        return crate::i18n::t(msg).into();
     }
     crate::ui::friendly_error(error)
 }
@@ -92,7 +101,20 @@ mod playback_error_tests {
     fn explains_youtube_bot_check_errors() {
         let message = playback_error_message("visionOS: Sign in to confirm you’re not a bot");
         assert!(message.contains("anonymous playback"));
-        assert!(message.contains("try another network."));
+        assert!(message.contains("after trying visionOS"));
+        assert!(message.contains("another network or VPN server"));
+        assert!(message.contains("Playback client"));
+        assert!(message.contains("yt-dlp"));
+        assert!(message.contains("YouTube watch history"));
+    }
+
+    #[::core::prelude::v1::test]
+    fn lists_every_client_tried_for_a_localized_verification_error() {
+        let error = "visionOS: Войдите в аккаунт, чтобы подтвердить, что вы не бот (LOGIN_REQUIRED)\n\
+                     iOS: Войдите в аккаунт, чтобы подтвердить, что вы не бот (LOGIN_REQUIRED)\n\
+                     yt-dlp: ERROR: [youtube] Войдите в аккаунт, чтобы подтвердить, что вы не бот";
+        let message = playback_error_message(error);
+        assert!(message.contains("after trying visionOS, iOS, yt-dlp"), "{message}");
     }
 
     #[::core::prelude::v1::test]
@@ -108,6 +130,13 @@ mod playback_error_tests {
         let message = playback_error_message(error);
         assert!(!message.contains("Check your connection"), "unexpected network message: {message}");
         assert!(message.contains("anonymous playback") || message.contains("verification"), "unexpected message: {message}");
+    }
+
+    #[::core::prelude::v1::test]
+    fn keeps_the_fallback_when_the_error_has_no_client_labels() {
+        let message = playback_error_message("Sign in to confirm you’re not a bot");
+        assert!(message.contains("anonymous playback"));
+        assert!(!message.contains("after trying"));
     }
 
     #[::core::prelude::v1::test]
@@ -1511,7 +1540,7 @@ const LIVE_EDGE_SLACK: f64 = 20.0;
 
 /// The video's right-click menu: youtube.com's items in youtube.com's order,
 /// then the app's own actions below a divider.
-fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui::app::MenuItem> {
+pub(crate) fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui::app::MenuItem> {
     use crate::ui::app::MenuItem;
     let pl = player.read(cx);
     let ui = *cx.global::<UiState>();
@@ -1547,7 +1576,8 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
                     cx.notify()
                 })
             })
-            .checked(looping),
+            .checked(looping)
+            .quick(),
         );
         // A-B repeat: mark the start and end of the section to loop
         let label_a = match ab_a {
@@ -1555,16 +1585,16 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
             None => translate("Mark A (start)").to_string(),
         };
         let p_a = player.clone();
-        items.push(MenuItem::new("flag", label_a, move |_, cx| p_a.update(cx, |p, cx| p.ab_mark_a(cx))));
+        items.push(MenuItem::new("flag", label_a, move |_, cx| p_a.update(cx, |p, cx| p.ab_mark_a(cx))).more());
         let label_b = match ab_b {
             Some(b) => tf!("Mark B ({0})", crate::api::json::format_duration(b as u64)),
             None => translate("Mark B (end)").to_string(),
         };
         let p_b = player.clone();
-        items.push(MenuItem::new("flag", label_b, move |_, cx| p_b.update(cx, |p, cx| p.ab_mark_b(cx))));
+        items.push(MenuItem::new("flag", label_b, move |_, cx| p_b.update(cx, |p, cx| p.ab_mark_b(cx))).more());
         if ab_a.is_some() || ab_b.is_some() {
             let p_clear = player.clone();
-            items.push(MenuItem::new("x", translate("Clear A-B repeat"), move |_, cx| p_clear.update(cx, |p, cx| p.ab_clear(cx))));
+            items.push(MenuItem::new("x", translate("Clear A-B repeat"), move |_, cx| p_clear.update(cx, |p, cx| p.ab_clear(cx))).more());
         }
     }
     // the control bar's Miniplayer button
@@ -1576,7 +1606,7 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
             } else {
                 crate::ui::app::go_back_keep_playing(window, cx);
             }
-        }));
+        }).quick());
     }
     if !id.is_empty() {
         let id1 = id.clone();
@@ -1598,11 +1628,11 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
                 ),
                 cx,
             );
-        }));
+        }).more().divider(true));
     }
-    items.push(MenuItem::new("bug", translate("Copy debug info"), move |_, cx| {
+    let debug_item = MenuItem::new("bug", translate("Copy debug info"), move |_, cx| {
         crate::ui::copy_text_to_clipboard(debug.clone(), cx);
-    }));
+    }).more();
     {
         // fetch the streams again and carry on from the same moment
         let player = player.clone();
@@ -1615,8 +1645,9 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
                     crate::ui::toast(cx, translate("Reloading the video"));
                 }
             })
-        }));
+        }).more().divider(true));
     }
+    items.push(debug_item);
     {
         let player = player.clone();
         items.push(MenuItem::new("info", translate("Stats for nerds"), move |_, cx| {
@@ -1626,16 +1657,14 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
             })
         }).checked(stats));
     }
-    // the app's own actions
-    let first_extra = items.len();
     {
         let player = player.clone();
-        items.push(MenuItem::new("camera", translate("Screenshot"), move |_, cx| player.update(cx, |p, cx| p.screenshot(cx))));
+        items.push(MenuItem::new("camera", translate("Screenshot"), move |_, cx| player.update(cx, |p, cx| p.screenshot(cx))).quick());
     }
     if !title.is_empty() {
         items.push(MenuItem::new("copy", translate("Copy title"), move |_, cx| {
             crate::ui::copy_text_to_clipboard(title.clone(), cx);
-        }));
+        }).more());
     }
     let music = crate::ui::music::on(cx);
     items.push(
@@ -1645,12 +1674,13 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
             }
             crate::ui::music::set(!music, cx);
         })
-        .checked(music),
+        .checked(music)
+        .quick(),
     );
     if !pip {
         items.push(MenuItem::new(if fill { "shrink" } else { "expand" }, translate(if fill { "Exit full window" } else { "Fill the window" }), |window, cx| {
             crate::ui::app::toggle_windowed_fullscreen(window, cx);
-        }));
+        }).checked(fill).quick());
     }
     {
         let player = player.clone();
@@ -1679,11 +1709,33 @@ fn context_items(player: &Entity<Player>, pip: bool, cx: &App) -> Vec<crate::ui:
                     p.frame_step(forward);
                     cx.notify();
                 });
-            }));
+            }).more().divider(!forward));
         }
     }
-    if let Some(first) = items.get_mut(first_extra) {
-        first.divider = true;
+    // The everyday rows come first in the list, in this order.
+    let order = |it: &MenuItem| match it.icon {
+        "link" => 0,
+        "info" => 2,
+        "external-link" => 3,
+        _ => 1,
+    };
+    // The More page in groups: A-B repeat, frame by frame, copying, then troubleshooting.
+    let group = |it: &MenuItem| match it.icon {
+        "flag" | "x" => 0,
+        "chevron-left" | "chevron-right" => 1,
+        "code" | "copy" | "bug" => 2,
+        _ => 3,
+    };
+    items.sort_by_key(|it| match it.place {
+        crate::ui::app::MenuPlace::List => order(it),
+        crate::ui::app::MenuPlace::More => group(it),
+        crate::ui::app::MenuPlace::Quick => 0,
+    });
+    let mut last = None;
+    for it in items.iter_mut().filter(|it| it.place == crate::ui::app::MenuPlace::More) {
+        let g = group(it);
+        it.divider = last.is_some_and(|l| l != g);
+        last = Some(g);
     }
     items
 }
